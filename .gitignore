@@ -1,0 +1,14 @@
+# Android/Gradle build outputs and local signing material
+.gradle/
+local.properties
+.idea/
+*.iml
+app/build/
+/release/*.apk
+/release/*.idsig
+*.keystore
+*.jks
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
