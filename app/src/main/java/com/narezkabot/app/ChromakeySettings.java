@@ -11,11 +11,15 @@ final class ChromakeySettings {
     static final float DEFAULT_SIMILARITY = 0.22f;
     static final float DEFAULT_SOFTNESS = 0.08f;
     static final float DEFAULT_OVERLAY_SCALE = 0.85f;
+    static final float DEFAULT_BANNER_VOLUME = 1.0f;
 
     int keyColor = DEFAULT_COLOR;
     float similarity = DEFAULT_SIMILARITY;
     float softness = DEFAULT_SOFTNESS;
     float overlayScale = DEFAULT_OVERLAY_SCALE;
+    float overlayX = 0.5f;
+    float overlayY = 0.5f;
+    float bannerVolume = DEFAULT_BANNER_VOLUME;
 
     static ChromakeySettings load(SharedPreferences preferences) {
         ChromakeySettings settings = new ChromakeySettings();
@@ -23,6 +27,9 @@ final class ChromakeySettings {
         settings.similarity = clamp(preferences.getFloat("chroma_similarity", DEFAULT_SIMILARITY), 0.02f, 0.8f);
         settings.softness = clamp(preferences.getFloat("chroma_softness", DEFAULT_SOFTNESS), 0.005f, 0.4f);
         settings.overlayScale = clamp(preferences.getFloat("overlay_scale", DEFAULT_OVERLAY_SCALE), 0.45f, 1.0f);
+        settings.overlayX = clamp(preferences.getFloat("overlay_x", 0.5f), 0f, 1f);
+        settings.overlayY = clamp(preferences.getFloat("overlay_y", 0.5f), 0f, 1f);
+        settings.bannerVolume = clamp(preferences.getFloat("banner_volume", DEFAULT_BANNER_VOLUME), 0f, 3f);
         return settings;
     }
 
@@ -32,6 +39,9 @@ final class ChromakeySettings {
                 .putFloat("chroma_similarity", similarity)
                 .putFloat("chroma_softness", softness)
                 .putFloat("overlay_scale", overlayScale)
+                .putFloat("overlay_x", overlayX)
+                .putFloat("overlay_y", overlayY)
+                .putFloat("banner_volume", bannerVolume)
                 .apply();
     }
 
@@ -41,13 +51,14 @@ final class ChromakeySettings {
 
     String toJson() {
         return "{\n" +
-                "  \"format\": \"narezka-chromakey-v1\",\n" +
+                "  \"format\": \"narezka-chromakey-v2\",\n" +
                 "  \"keyColor\": \"" + colorHex() + "\",\n" +
                 String.format(Locale.US, "  \"similarity\": %.3f,\n", similarity) +
                 String.format(Locale.US, "  \"softness\": %.3f,\n", softness) +
                 String.format(Locale.US, "  \"overlayScale\": %.3f,\n", overlayScale) +
-                "  \"placement\": \"center\",\n" +
-                "  \"adSchedule\": \"one 5-second banner centered in each 30-second block\"\n" +
+                String.format(Locale.US, "  \"position\": { \"x\": %.3f, \"y\": %.3f },\n", overlayX, overlayY) +
+                String.format(Locale.US, "  \"bannerVolume\": %.2f,\n", bannerVolume) +
+                "  \"adSchedule\": \"one 5-second banner in each 30-second block\"\n" +
                 "}\n";
     }
 

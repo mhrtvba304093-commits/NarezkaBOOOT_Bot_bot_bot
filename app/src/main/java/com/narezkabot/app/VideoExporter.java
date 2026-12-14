@@ -5,7 +5,6 @@ import android.graphics.Bitmap;
 import android.graphics.Matrix;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
-import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaMuxer;
@@ -16,41 +15,19 @@ import android.view.Surface;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * Local MP4 exporter. Frames are sampled from the source, the bundled/custom banner is
- * chroma-keyed with OpenGL, and compatible AAC samples are copied from the source audio.
+ * chroma-keyed with OpenGL, while source and banner audio are mixed and re-encoded as AAC.
  */
 final class VideoExporter {
     interface ProgressListener {
         void onProgress(int progress, String message);
     }
 
-    private static final int OUTPUT_FPS = 20;
+    private static final int OUTPUT_FPS = 15;
     private static final int MAX_OUTPUT_EDGE = 1280;
     private static final int MAX_BANNER_EDGE = 960;
-
-    private static final class AudioSample {
-        final byte[] data;
-        final long presentationTimeUs;
-
-        AudioSample(byte[] data, long presentationTimeUs) {
-            this.data = data;
-            this.presentationTimeUs = presentationTimeUs;
-        }
-    }
-
-    private static final class AudioData {
-        final MediaFormat format;
-        final List<AudioSample> samples;
-
-        AudioData(MediaFormat format, List<AudioSample> samples) {
-            this.format = format;
-            this.samples = samples;
-        }
-    }
 
     private static final class MuxState {
         final MediaMuxer muxer;
@@ -139,7 +116,12 @@ final class VideoExporter {
             bannerHeight = even(Math.max(16, Math.round(rawBannerHeight * bannerScale)));
             if (bannerDurationUs <= 0) bannerDurationUs = 5_000_000L;
 
-            AudioData audioData = readAacAudio(context, sourceUri, clipStartUs, clipStartUs + clipDurationUs);
+            final long adDurationUs = Math.min(6_000_000L, Math.max(250_000L, bannerDurationUs));
+            final long[] adStartsUs = createAdWindows(clipLengthSeconds, adDurationUs);
+            if (listener != null) listener.onProgress(3, "Смешиваем звук исходника и баннера…");
+            AudioMixer.Result audioData = AudioMixer.mixAndEncode(context, sourceUri, customBannerUri, bundledBanner,
+                    clipStartUs, clipDurationUs, adDurationUs, adStartsUs, settings.bannerVolume);
+
             outputPfd = context.getContentResolver().openFileDescriptor(outputUri, "rw");
             if (outputPfd == null) throw new IOException("Не удалось открыть выбранный файл для записи.");
             muxer = new MediaMuxer(outputPfd.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
@@ -157,8 +139,6 @@ final class VideoExporter {
             encoder.start();
             renderer = new GlFrameRenderer(encoderSurface, outputWidth, outputHeight, bannerWidth, bannerHeight);
 
-            final long adDurationUs = Math.min(6_000_000L, Math.max(250_000L, bannerDurationUs));
-            final long[] adStartsUs = createAdWindows(clipLengthSeconds, adDurationUs);
             final int frameCount = clipLengthSeconds * OUTPUT_FPS;
             MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
 
@@ -210,7 +190,7 @@ final class VideoExporter {
             if (!muxState.started) throw new IllegalStateException("Кодер не вернул формат видео.");
 
             if (audioData != null && muxState.audioTrack >= 0) {
-                for (AudioSample sample : audioData.samples) {
+                for (AudioMixer.EncodedSample sample : audioData.samples) {
                     ByteBuffer audioBuffer = ByteBuffer.wrap(sample.data);
                     MediaCodec.BufferInfo audioInfo = new MediaCodec.BufferInfo();
                     audioInfo.set(0, sample.data.length, sample.presentationTimeUs, 0);
@@ -284,57 +264,6 @@ final class VideoExporter {
             starts[block] = blockStart + (blockEnd - blockStart - duration) / 2L;
         }
         return starts;
-    }
-
-    private static AudioData readAacAudio(Context context, Uri sourceUri, long startUs, long endUs) {
-        MediaExtractor extractor = new MediaExtractor();
-        try {
-            extractor.setDataSource(context, sourceUri, null);
-            int audioTrack = -1;
-            MediaFormat audioFormat = null;
-            for (int i = 0; i < extractor.getTrackCount(); i++) {
-                MediaFormat format = extractor.getTrackFormat(i);
-                String mime = format.getString(MediaFormat.KEY_MIME);
-                if (mime != null && mime.equalsIgnoreCase("audio/mp4a-latm")) {
-                    audioTrack = i;
-                    audioFormat = format;
-                    break;
-                }
-            }
-            if (audioTrack < 0 || audioFormat == null) return null;
-            extractor.selectTrack(audioTrack);
-            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
-            int bufferCapacity = 512 * 1024;
-            if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
-                try { bufferCapacity = Math.max(bufferCapacity, audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)); }
-                catch (Exception ignored) { }
-            }
-            bufferCapacity = Math.min(bufferCapacity, 4 * 1024 * 1024);
-            ByteBuffer sampleBuffer = ByteBuffer.allocate(bufferCapacity);
-            List<AudioSample> samples = new ArrayList<>();
-            while (true) {
-                sampleBuffer.clear();
-                int size = extractor.readSampleData(sampleBuffer, 0);
-                if (size < 0) break;
-                long pts = extractor.getSampleTime();
-                if (pts < 0 || pts > endUs) break;
-                if (pts >= startUs && pts < endUs) {
-                    if (size > sampleBuffer.capacity()) throw new IOException("Слишком большой аудиосэмпл.");
-                    byte[] bytes = new byte[size];
-                    sampleBuffer.position(0);
-                    sampleBuffer.limit(size);
-                    sampleBuffer.get(bytes);
-                    samples.add(new AudioSample(bytes, Math.max(0L, pts - startUs)));
-                }
-                if (!extractor.advance()) break;
-            }
-            return samples.isEmpty() ? null : new AudioData(audioFormat, samples);
-        } catch (Exception ignored) {
-            // Unsupported or damaged audio should not prevent a silent video export.
-            return null;
-        } finally {
-            try { extractor.release(); } catch (Exception ignored) { }
-        }
     }
 
     private static Bitmap rotate(Bitmap bitmap, int degrees) {

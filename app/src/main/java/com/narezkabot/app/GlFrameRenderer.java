@@ -113,11 +113,13 @@ final class GlFrameRenderer {
             float fullBannerHeight = fullBannerWidth / Math.max(0.1f, bannerAspect);
             float halfWidth = fullBannerWidth / width;
             float halfHeight = fullBannerHeight / height;
+            float centerX = (ChromakeySettings.clamp(settings.overlayX, 0f, 1f) - 0.5f) * 2f;
+            float centerY = (0.5f - ChromakeySettings.clamp(settings.overlayY, 0f, 1f)) * 2f;
             float[] vertices = {
-                    -halfWidth, -halfHeight,
-                     halfWidth, -halfHeight,
-                    -halfWidth,  halfHeight,
-                     halfWidth,  halfHeight
+                    centerX - halfWidth, centerY - halfHeight,
+                    centerX + halfWidth, centerY - halfHeight,
+                    centerX - halfWidth, centerY + halfHeight,
+                    centerX + halfWidth, centerY + halfHeight
             };
 
             GLES20.glEnable(GLES20.GL_BLEND);

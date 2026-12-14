@@ -1,9 +1,14 @@
 package com.narezkabot.app;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -11,6 +16,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -49,6 +55,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_EXPORT_VIDEO = 12;
     private static final int REQUEST_EXPORT_CHROMA = 13;
     private static final int REQUEST_EXPORT_BATCH = 14;
+    private static final int REQUEST_NOTIFICATION_PERMISSION = 15;
     private static final String PREFS_NAME = "narezka-settings";
 
     private static final int BG = Color.rgb(9, 13, 19);
@@ -62,6 +69,21 @@ public final class MainActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final BroadcastReceiver renderReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            exporting = intent.getBooleanExtra("running", false);
+            jobProgress = intent.getIntExtra("progress", 0);
+            jobMessage = intent.getStringExtra("message");
+            if (jobMessage == null) jobMessage = "";
+            if (jobStatusView != null) jobStatusView.setText(jobMessage);
+            if (jobProgressBar != null) jobProgressBar.setProgress(jobProgress);
+            if (!exporting) {
+                renderPage();
+                if (intent.getBooleanExtra("success", false)) toast(jobMessage);
+                else if (!jobMessage.isEmpty()) toast("Экспорт не завершён: " + jobMessage);
+            }
+        }
+    };
 
     private SharedPreferences preferences;
     private ChromakeySettings chromaSettings;
@@ -69,6 +91,10 @@ public final class MainActivity extends Activity {
     private Uri customBannerUri;
     private File bundledBanner;
     private Bitmap thumbnail;
+    private Bitmap[] timelineFrames = new Bitmap[0];
+    private long timelineStartMs;
+    private int videoDisplayWidth;
+    private int videoDisplayHeight;
     private Bitmap rawBannerPreview;
     private Bitmap processedBannerPreview;
     private long videoDurationMs;
@@ -87,6 +113,17 @@ public final class MainActivity extends Activity {
     private ChromakeySettings pendingExportSettings;
 
     private LinearLayout content;
+    private LinearLayout timelinePanel;
+    private TimelineStripView timelineStripView;
+    private SeekBar timelineSeekBar;
+    private TextView timelineTimeView;
+    private TextView selectedHighlightTimeView;
+    private FrameLayout chromaPreviewFrame;
+    private float dragStartRawX;
+    private float dragStartRawY;
+    private float dragStartPositionX;
+    private float dragStartPositionY;
+    private boolean renderReceiverRegistered;
     private TextView jobStatusView;
     private ProgressBar jobProgressBar;
     private ImageView chromaPreviewView;
@@ -94,15 +131,22 @@ public final class MainActivity extends Activity {
     private TextView similarityValueView;
     private TextView softnessValueView;
     private TextView scaleValueView;
+    private TextView volumeValueView;
     private SeekBar similaritySeekBar;
     private SeekBar softnessSeekBar;
     private SeekBar scaleSeekBar;
+    private SeekBar volumeSeekBar;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         chromaSettings = ChromakeySettings.load(preferences);
+        exporting = preferences.getBoolean("render_running", false);
+        if (exporting) {
+            jobProgress = preferences.getInt("render_progress", 0);
+            jobMessage = preferences.getString("render_message", "Рендер выполняется в фоне…");
+        }
         clipLengthSeconds = preferences.getInt("clip_length", 30);
         if (clipLengthSeconds != 30 && clipLengthSeconds != 60) clipLengthSeconds = 30;
         String savedVideo = preferences.getString("video_uri", null);
@@ -132,10 +176,43 @@ public final class MainActivity extends Activity {
         content.setOrientation(LinearLayout.VERTICAL);
         scrollView.addView(content, new ScrollView.LayoutParams(-1, -2));
         root.addView(scrollView, new LinearLayout.LayoutParams(-1, 0, 1f));
+        timelinePanel = vertical();
+        timelinePanel.setVisibility(View.GONE);
+        root.addView(timelinePanel, new LinearLayout.LayoutParams(-1, -2));
 
         renderPage();
         startBundledBannerLoad();
         if (videoUri != null) loadVideoInfo(videoUri, false);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATION_PERMISSION);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        IntentFilter filter = new IntentFilter(VideoRenderService.ACTION_PROGRESS);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(renderReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(renderReceiver, filter);
+        renderReceiverRegistered = true;
+        boolean running = preferences.getBoolean("render_running", false);
+        String message = preferences.getString("render_message", "");
+        int progress = preferences.getInt("render_progress", 0);
+        if (running != exporting || !message.equals(jobMessage)) {
+            exporting = running;
+            jobMessage = message;
+            jobProgress = progress;
+            renderPage();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (renderReceiverRegistered) {
+            try { unregisterReceiver(renderReceiver); } catch (Exception ignored) { }
+            renderReceiverRegistered = false;
+        }
+        super.onPause();
     }
 
     @Override
@@ -143,6 +220,7 @@ public final class MainActivity extends Activity {
         super.onDestroy();
         worker.shutdownNow();
         if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
+        recycleTimelineFrames(timelineFrames);
         if (rawBannerPreview != null && !rawBannerPreview.isRecycled()) rawBannerPreview.recycle();
         if (processedBannerPreview != null && !processedBannerPreview.isRecycled()) processedBannerPreview.recycle();
     }
@@ -208,13 +286,20 @@ public final class MainActivity extends Activity {
         jobStatusView = null;
         jobProgressBar = null;
         chromaPreviewView = null;
+        chromaPreviewFrame = null;
+        selectedHighlightTimeView = null;
         colorValueView = null;
         similarityValueView = null;
         softnessValueView = null;
         scaleValueView = null;
+        volumeValueView = null;
         similaritySeekBar = null;
         softnessSeekBar = null;
         scaleSeekBar = null;
+        volumeSeekBar = null;
+        timelineStripView = null;
+        timelineSeekBar = null;
+        timelineTimeView = null;
 
         if (currentTab == 0) renderHome(); else renderChroma();
         // Refresh only the short tab title; the tab row remains fixed.
@@ -248,6 +333,74 @@ public final class MainActivity extends Activity {
                     }
                 }
             }
+        }
+        renderTimelinePanel();
+    }
+
+    private void renderTimelinePanel() {
+        if (timelinePanel == null) return;
+        timelinePanel.removeAllViews();
+        boolean visible = currentTab == 0 && videoUri != null && videoDurationMs > 0;
+        timelinePanel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (!visible) return;
+
+        timelinePanel.setPadding(dp(12), dp(10), dp(12), dp(7));
+        timelinePanel.setBackground(shape(PANEL, 18, OUTLINE, 1));
+        long clipMs = clipLengthSeconds * 1000L;
+        long maxStart = Math.max(0L, videoDurationMs - clipMs);
+        if (!highlights.isEmpty() && selectedHighlight < highlights.size()) {
+            timelineStartMs = highlights.get(selectedHighlight).startMs;
+        }
+        timelineStartMs = Math.max(0L, Math.min(maxStart, timelineStartMs));
+
+        LinearLayout header = horizontal();
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView label = text("ТАЙМЛАЙН  ·  ПЕРЕТАЩИТЕ ВЫДЕЛЕНИЕ", 9, SECONDARY, true);
+        label.setLetterSpacing(0.05f);
+        header.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
+        timelineTimeView = text(formatTime(timelineStartMs) + " — " + formatTime(Math.min(videoDurationMs, timelineStartMs + clipMs)), 10, ACCENT, true);
+        header.addView(timelineTimeView);
+        timelinePanel.addView(header, margin(0, 0, 0, 7));
+
+        timelineStripView = new TimelineStripView(this);
+        timelineStripView.setTimeline(timelineFrames, videoDurationMs, clipMs, timelineStartMs, this::updateTimelineStart);
+        timelinePanel.addView(timelineStripView, new LinearLayout.LayoutParams(-1, dp(42)));
+
+        timelineSeekBar = new SeekBar(this);
+        timelineSeekBar.setMax(1000);
+        timelineSeekBar.setProgress(maxStart <= 0 ? 0 : (int) (timelineStartMs * 1000L / maxStart));
+        timelineSeekBar.setEnabled(maxStart > 0 && !exporting && !analyzing);
+        try {
+            timelineSeekBar.getProgressDrawable().setTint(ACCENT);
+            timelineSeekBar.getThumb().setTint(ACCENT);
+        } catch (Exception ignored) { }
+        timelineSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser && maxStart > 0) updateTimelineStart(maxStart * progress / 1000L);
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) { }
+            @Override public void onStopTrackingTouch(SeekBar seekBar) { }
+        });
+        timelinePanel.addView(timelineSeekBar, margin(-7, 0, -7, 0));
+    }
+
+    private void updateTimelineStart(long requestedStartMs) {
+        long clipMs = clipLengthSeconds * 1000L;
+        long maxStart = Math.max(0L, videoDurationMs - clipMs);
+        timelineStartMs = Math.max(0L, Math.min(maxStart, requestedStartMs));
+        if (!highlights.isEmpty() && selectedHighlight < highlights.size()) {
+            Highlight old = highlights.get(selectedHighlight);
+            highlights.set(selectedHighlight, new Highlight(timelineStartMs, timelineStartMs + clipMs, old.score));
+            if (selectedHighlightTimeView != null) {
+                selectedHighlightTimeView.setText(formatTime(timelineStartMs) + " — " + formatTime(timelineStartMs + clipMs));
+            }
+        }
+        if (timelineTimeView != null) {
+            timelineTimeView.setText(formatTime(timelineStartMs) + " — " + formatTime(Math.min(videoDurationMs, timelineStartMs + clipMs)));
+        }
+        if (timelineStripView != null) timelineStripView.setStartMs(timelineStartMs);
+        if (timelineSeekBar != null && maxStart > 0 && !timelineSeekBar.isPressed()) {
+            timelineSeekBar.setProgress((int) (timelineStartMs * 1000L / maxStart));
         }
     }
 
@@ -453,7 +606,9 @@ public final class MainActivity extends Activity {
         row.addView(number, new LinearLayout.LayoutParams(dp(38), dp(38)));
         LinearLayout details = vertical();
         details.setPadding(dp(12), 0, dp(8), 0);
-        details.addView(text(formatTime(highlight.startMs) + " — " + formatTime(highlight.endMs), 14, PRIMARY, true));
+        TextView range = text(formatTime(highlight.startMs) + " — " + formatTime(highlight.endMs), 14, PRIMARY, true);
+        details.addView(range);
+        if (selected) selectedHighlightTimeView = range;
         details.addView(text("Лучший визуальный фрагмент", 10, SECONDARY, false), margin(0, 4, 0, 0));
         row.addView(details, new LinearLayout.LayoutParams(0, -2, 1f));
         LinearLayout scoreBox = vertical();
@@ -478,23 +633,49 @@ public final class MainActivity extends Activity {
         content.addView(previewCard, margin(0, 0, 0, 14));
         addTopLabel(previewCard, "ПРЕДПРОСМОТР", "RUSTER.gg", "LIVE KEY");
         FrameLayout previewFrame = new FrameLayout(this);
+        chromaPreviewFrame = previewFrame;
         GradientDrawable previewBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
                 new int[]{0xFF1C2732, 0xFF0C121A, 0xFF19232D});
         previewBg.setCornerRadius(dp(17));
         previewBg.setStroke(dp(1), OUTLINE);
         previewFrame.setBackground(previewBg);
         previewFrame.setClipToOutline(true);
+        if (thumbnail != null && !thumbnail.isRecycled()) {
+            ImageView videoBackground = new ImageView(this);
+            videoBackground.setImageBitmap(thumbnail);
+            videoBackground.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            previewFrame.addView(videoBackground, new FrameLayout.LayoutParams(-1, -1));
+        } else {
+            TextView emptyPreview = text("Выберите видео для предпросмотра", 11, SECONDARY, true);
+            emptyPreview.setGravity(Gravity.CENTER);
+            previewFrame.addView(emptyPreview, new FrameLayout.LayoutParams(-1, -1));
+        }
         chromaPreviewView = new ImageView(this);
-        chromaPreviewView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        previewFrame.addView(chromaPreviewView, new FrameLayout.LayoutParams(-1, -1));
-        TextView previewTag = text("ФОН УДАЛЁН", 9, ACCENT, true);
-        previewTag.setLetterSpacing(0.08f);
+        chromaPreviewView.setScaleType(ImageView.ScaleType.FIT_XY);
+        FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(dp(170), dp(300), Gravity.CENTER);
+        previewFrame.addView(chromaPreviewView, overlayParams);
+        chromaPreviewView.setOnTouchListener((view, event) -> moveBannerInPreview(view, event));
+        TextView previewTag = text("ХРОМАКЕЙ · DRAG", 9, ACCENT, true);
+        previewTag.setLetterSpacing(0.06f);
         previewTag.setPadding(dp(9), dp(6), dp(9), dp(6));
         previewTag.setBackground(shape(0xCC0A1017, 10, 0xCC0A1017, 0));
         FrameLayout.LayoutParams tagParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.RIGHT);
         tagParams.setMargins(0, 0, dp(10), dp(10));
         previewFrame.addView(previewTag, tagParams);
-        previewCard.addView(previewFrame, new LinearLayout.LayoutParams(-1, dp(260)));
+        previewCard.addView(previewFrame, new LinearLayout.LayoutParams(-1, dp(250)));
+        LinearLayout previewActions = horizontal();
+        previewActions.setGravity(Gravity.CENTER_VERTICAL);
+        TextView dragHint = text("Зажмите баннер и переместите его", 10, SECONDARY, false);
+        previewActions.addView(dragHint, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView centerBanner = button("В центр", false);
+        centerBanner.setOnClickListener(v -> {
+            chromaSettings.overlayX = 0.5f;
+            chromaSettings.overlayY = 0.5f;
+            chromaSettings.save(preferences);
+            updatePreviewOverlayPosition();
+        });
+        previewActions.addView(centerBanner, new LinearLayout.LayoutParams(dp(94), dp(38)));
+        previewCard.addView(previewActions, margin(0, 9, 0, 0));
         refreshChromaPreview();
 
         LinearLayout colorCard = card(PANEL, OUTLINE, 1, 22);
@@ -526,7 +707,10 @@ public final class MainActivity extends Activity {
         addSpace(controls, 14);
         addSlider(controls, "Размер баннера", scaleProgress(), 0, 100, 67,
                 " scale", 2);
-        TextView help = text("Поднимайте порог, если по краям остался синий ореол. Мягкость сглаживает границу вокруг логотипа.", 11, SECONDARY, false);
+        addSpace(controls, 14);
+        addSlider(controls, "Громкость выбранного баннера", volumeProgress(), 0, 300, 100,
+                " volume", 3);
+        TextView help = text("Перетащите баннер в окне предпросмотра. Громкость 0× отключает рекламу, до 3× усиливает её звук. Исходный звук видео сохраняется.", 11, SECONDARY, false);
         help.setLineSpacing(dp(3), 1f);
         controls.addView(help, margin(0, 14, 0, 0));
 
@@ -538,7 +722,7 @@ public final class MainActivity extends Activity {
                 : "30 секунд → 1 баннер в середине клипа (примерно 00:15).", 12, PRIMARY, false);
         scheduleText.setLineSpacing(dp(4), 1f);
         schedule.addView(scheduleText);
-        TextView scheduleHint = text("Встроенный ролик RUSTER.gg около 5 секунд. Исходный звук клипа сохраняется; звук рекламного ролика не добавляется.", 10, SECONDARY, false);
+        TextView scheduleHint = text("Встроенный ролик RUSTER.gg около 5 секунд. Его звук микшируется с оригиналом; для 60 секунд вставляются два ролика.", 10, SECONDARY, false);
         scheduleHint.setLineSpacing(dp(3), 1f);
         schedule.addView(scheduleHint, margin(0, 8, 0, 0));
 
@@ -581,9 +765,12 @@ public final class MainActivity extends Activity {
         } else if (controlIndex == 1) {
             softnessSeekBar = seekBar;
             softnessValueView = value;
-        } else {
+        } else if (controlIndex == 2) {
             scaleSeekBar = seekBar;
             scaleValueView = value;
+        } else {
+            volumeSeekBar = seekBar;
+            volumeValueView = value;
         }
         updateSliderLabel(controlIndex, value);
         seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -591,10 +778,12 @@ public final class MainActivity extends Activity {
                 if (!fromUser) return;
                 if (controlIndex == 0) chromaSettings.similarity = 0.05f + p / 100f * 0.45f;
                 else if (controlIndex == 1) chromaSettings.softness = 0.01f + p / 100f * 0.22f;
-                else chromaSettings.overlayScale = 0.55f + p / 100f * 0.45f;
+                else if (controlIndex == 2) chromaSettings.overlayScale = 0.55f + p / 100f * 0.45f;
+                else chromaSettings.bannerVolume = p / 100f;
                 chromaSettings.save(preferences);
                 updateSliderLabel(controlIndex, value);
-                schedulePreviewRefresh();
+                if (controlIndex == 2) updatePreviewOverlayPosition();
+                if (controlIndex < 3) schedulePreviewRefresh();
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { }
             @Override public void onStopTrackingTouch(SeekBar bar) { refreshChromaPreview(); }
@@ -604,12 +793,14 @@ public final class MainActivity extends Activity {
     private int similarityProgress() { return Math.round((chromaSettings.similarity - 0.05f) / 0.45f * 100f); }
     private int softnessProgress() { return Math.round((chromaSettings.softness - 0.01f) / 0.22f * 100f); }
     private int scaleProgress() { return Math.round((chromaSettings.overlayScale - 0.55f) / 0.45f * 100f); }
+    private int volumeProgress() { return Math.round(chromaSettings.bannerVolume * 100f); }
 
     private void updateSliderLabel(int index, TextView view) {
         if (view == null) return;
         if (index == 0) view.setText(Math.round(chromaSettings.similarity * 100) + "%");
         else if (index == 1) view.setText(Math.round(chromaSettings.softness * 100) + "%");
-        else view.setText(Math.round(chromaSettings.overlayScale * 100) + "%");
+        else if (index == 2) view.setText(Math.round(chromaSettings.overlayScale * 100) + "%");
+        else view.setText(String.format(Locale.US, "%.1f×", chromaSettings.bannerVolume));
     }
 
     private void schedulePreviewRefresh() {
@@ -650,16 +841,75 @@ public final class MainActivity extends Activity {
         renderPage();
     }
 
+    private boolean moveBannerInPreview(View view, android.view.MotionEvent event) {
+        switch (event.getActionMasked()) {
+            case android.view.MotionEvent.ACTION_DOWN:
+                dragStartRawX = event.getRawX();
+                dragStartRawY = event.getRawY();
+                dragStartPositionX = chromaSettings.overlayX;
+                dragStartPositionY = chromaSettings.overlayY;
+                if (view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(true);
+                return true;
+            case android.view.MotionEvent.ACTION_MOVE:
+                if (chromaPreviewFrame != null && chromaPreviewFrame.getWidth() > 0 && chromaPreviewFrame.getHeight() > 0) {
+                    chromaSettings.overlayX = ChromakeySettings.clamp(dragStartPositionX
+                            + (event.getRawX() - dragStartRawX) / chromaPreviewFrame.getWidth(), 0f, 1f);
+                    chromaSettings.overlayY = ChromakeySettings.clamp(dragStartPositionY
+                            + (event.getRawY() - dragStartRawY) / chromaPreviewFrame.getHeight(), 0f, 1f);
+                    updatePreviewOverlayPosition();
+                }
+                return true;
+            case android.view.MotionEvent.ACTION_UP:
+            case android.view.MotionEvent.ACTION_CANCEL:
+                chromaSettings.save(preferences);
+                if (view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(false);
+                if (event.getActionMasked() == android.view.MotionEvent.ACTION_UP) view.performClick();
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private void updatePreviewOverlayPosition() {
+        if (chromaPreviewView == null || chromaPreviewFrame == null) return;
+        android.view.ViewGroup.LayoutParams rawParams = chromaPreviewView.getLayoutParams();
+        if (!(rawParams instanceof FrameLayout.LayoutParams)) return;
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) rawParams;
+        float scale = chromaSettings.overlayScale / ChromakeySettings.DEFAULT_OVERLAY_SCALE;
+        params.width = dp(Math.max(90, Math.round(170 * scale)));
+        params.height = dp(Math.max(160, Math.round(300 * scale)));
+        params.gravity = Gravity.TOP | Gravity.LEFT;
+        int frameWidth = chromaPreviewFrame.getWidth();
+        int frameHeight = chromaPreviewFrame.getHeight();
+        if (frameWidth <= 0 || frameHeight <= 0) {
+            chromaPreviewFrame.post(this::updatePreviewOverlayPosition);
+            return;
+        }
+        params.leftMargin = Math.round(chromaSettings.overlayX * frameWidth - params.width / 2f);
+        params.topMargin = Math.round(chromaSettings.overlayY * frameHeight - params.height / 2f);
+        chromaPreviewView.setLayoutParams(params);
+    }
+
     private void refreshChromaPreview() {
-        if (chromaPreviewView == null || rawBannerPreview == null || rawBannerPreview.isRecycled()) return;
+        if (chromaPreviewView == null) return;
+        if (rawBannerPreview == null || rawBannerPreview.isRecycled()) {
+            updatePreviewOverlayPosition();
+            updateSliderLabel(0, similarityValueView);
+            updateSliderLabel(1, softnessValueView);
+            updateSliderLabel(2, scaleValueView);
+            updateSliderLabel(3, volumeValueView);
+            return;
+        }
         Bitmap processed = applyChromaPreview(rawBannerPreview, chromaSettings);
         if (processedBannerPreview != null && !processedBannerPreview.isRecycled()) processedBannerPreview.recycle();
         processedBannerPreview = processed;
         chromaPreviewView.setImageBitmap(processedBannerPreview);
+        updatePreviewOverlayPosition();
         if (colorValueView != null) colorValueView.setText(chromaSettings.colorHex());
         updateSliderLabel(0, similarityValueView);
         updateSliderLabel(1, softnessValueView);
         updateSliderLabel(2, scaleValueView);
+        updateSliderLabel(3, volumeValueView);
         if (similaritySeekBar != null && !similaritySeekBar.isPressed()) similaritySeekBar.setProgress(similarityProgress());
         if (softnessSeekBar != null && !softnessSeekBar.isPressed()) softnessSeekBar.setProgress(softnessProgress());
         if (scaleSeekBar != null && !scaleSeekBar.isPressed()) scaleSeekBar.setProgress(scaleProgress());
@@ -787,92 +1037,42 @@ public final class MainActivity extends Activity {
     }
 
     private void beginBatchExport(Uri treeUri) {
-        if (videoUri == null || highlights.isEmpty()) return;
-        final Uri source = videoUri;
-        final Uri banner = customBannerUri;
-        final int length = pendingExportLength;
-        final ChromakeySettings settings = pendingExportSettings == null ? copySettings(chromaSettings) : pendingExportSettings;
-        final List<Highlight> batch = new ArrayList<>(highlights);
-        exporting = true;
-        jobProgress = 0;
-        jobMessage = "Подготовка пакетного экспорта…";
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        renderPage();
-        worker.execute(() -> {
-            int completed = 0;
-            List<String> errors = new ArrayList<>();
-            try {
-                File defaultBanner = ensureBundledBanner();
-                for (int i = 0; i < batch.size(); i++) {
-                    Highlight highlight = batch.get(i);
-                    String name = String.format(Locale.US, "narezka_%ds_%02d.mp4", length, i + 1);
-                    try {
-                        Uri directory = DocumentsContract.buildDocumentUriUsingTree(
-                                treeUri, DocumentsContract.getTreeDocumentId(treeUri));
-                        Uri output = DocumentsContract.createDocument(getContentResolver(), directory, "video/mp4", name);
-                        if (output == null) throw new IOException("Не удалось создать файл " + name);
-                        final int clipIndex = i;
-                        VideoExporter.export(this, source, banner, defaultBanner, output, highlight, length, settings,
-                                (progress, message) -> updateJobProgress(
-                                        (clipIndex * 100 + progress) / batch.size(),
-                                        "Клип " + (clipIndex + 1) + " / " + batch.size() + " · " + message));
-                        completed++;
-                    } catch (Exception exception) {
-                        errors.add(name);
-                    }
-                }
-            } catch (Exception exception) {
-                errors.add("папка экспорта");
-            }
-            final int done = completed;
-            final List<String> failed = errors;
-            mainHandler.post(() -> {
-                exporting = false;
-                jobProgress = 100;
-                jobMessage = "Пакетный экспорт: " + done + " / " + batch.size();
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                renderPage();
-                if (failed.isEmpty()) toast("Сохранено клипов: " + done + ".");
-                else toast("Сохранено " + done + " из " + batch.size() + ". Не удалось: " + failed.size() + ".");
-            });
-        });
+        if (videoUri == null || highlights.isEmpty() || exporting || analyzing) return;
+        Uri source = videoUri;
+        Uri banner = customBannerUri;
+        int length = pendingExportLength;
+        ChromakeySettings settings = pendingExportSettings == null ? copySettings(chromaSettings) : pendingExportSettings;
+        List<Highlight> batch = new ArrayList<>(highlights);
+        startRenderService(VideoRenderService.batchIntent(this, source, banner, treeUri, batch, length, settings),
+                "Пакетный экспорт запускается…");
     }
 
     private void beginExport(Uri outputUri) {
-        if (videoUri == null || pendingExportHighlight == null) return;
+        if (videoUri == null || pendingExportHighlight == null || exporting || analyzing) return;
+        Uri source = videoUri;
+        Uri banner = customBannerUri;
+        Highlight highlight = pendingExportHighlight;
+        int length = pendingExportLength;
+        ChromakeySettings settings = pendingExportSettings == null ? copySettings(chromaSettings) : pendingExportSettings;
+        startRenderService(VideoRenderService.singleIntent(this, source, banner, outputUri, highlight, length, settings),
+                "Экспорт запускается…");
+    }
+
+    private void startRenderService(Intent renderIntent, String initialMessage) {
         exporting = true;
         jobProgress = 0;
-        jobMessage = "Подготовка видеокодера…";
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        jobMessage = initialMessage;
         renderPage();
-        final Uri source = videoUri;
-        final Uri banner = customBannerUri;
-        final Highlight highlight = pendingExportHighlight;
-        final int length = pendingExportLength;
-        final ChromakeySettings settings = pendingExportSettings == null ? copySettings(chromaSettings) : pendingExportSettings;
-        worker.execute(() -> {
-            try {
-                File defaultBanner = ensureBundledBanner();
-                VideoExporter.export(this, source, banner, defaultBanner, outputUri, highlight, length, settings,
-                        (progress, message) -> updateJobProgress(progress, message));
-                mainHandler.post(() -> {
-                    exporting = false;
-                    jobProgress = 100;
-                    jobMessage = "Экспорт завершён · MP4 сохранён";
-                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    renderPage();
-                    toast("Готово! Клип сохранён.");
-                });
-            } catch (Exception exception) {
-                mainHandler.post(() -> {
-                    exporting = false;
-                    jobMessage = "Не удалось экспортировать видео";
-                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    renderPage();
-                    toast(exception.getMessage() == null ? "Ошибка экспорта. Попробуйте другой исходный файл." : exception.getMessage());
-                });
-            }
-        });
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(renderIntent);
+            else startService(renderIntent);
+        } catch (Exception exception) {
+            exporting = false;
+            jobProgress = 0;
+            jobMessage = "Не удалось запустить фоновый экспорт";
+            renderPage();
+            toast(exception.getMessage() == null ? jobMessage : exception.getMessage());
+        }
     }
 
     private void updateJobProgress(int progress, String message) {
@@ -938,8 +1138,13 @@ public final class MainActivity extends Activity {
                 loadingVideo = true;
                 videoDurationMs = 0;
                 videoDimensions = "";
+                videoDisplayWidth = 0;
+                videoDisplayHeight = 0;
+                timelineStartMs = 0;
                 if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
                 thumbnail = null;
+                recycleTimelineFrames(timelineFrames);
+                timelineFrames = new Bitmap[0];
                 videoName = displayName(uri);
                 renderPage();
                 loadVideoInfo(uri, true);
@@ -951,6 +1156,10 @@ public final class MainActivity extends Activity {
                 toast("Баннер выбран. Параметры хромакея можно настроить во вкладке «Хромакей».");
             }
         } else if (requestCode == REQUEST_EXPORT_VIDEO) {
+            try {
+                int takeFlags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                getContentResolver().takePersistableUriPermission(uri, takeFlags);
+            } catch (Exception ignored) { }
             beginExport(uri);
         } else if (requestCode == REQUEST_EXPORT_BATCH) {
             try {
@@ -969,11 +1178,16 @@ public final class MainActivity extends Activity {
         videoDurationMs = 0;
         videoName = "";
         videoDimensions = "";
+        videoDisplayWidth = 0;
+        videoDisplayHeight = 0;
+        timelineStartMs = 0;
         loadingVideo = false;
         highlights.clear();
         preferences.edit().remove("video_uri").apply();
         if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
         thumbnail = null;
+        recycleTimelineFrames(timelineFrames);
+        timelineFrames = new Bitmap[0];
         renderPage();
     }
 
@@ -982,7 +1196,10 @@ public final class MainActivity extends Activity {
         worker.execute(() -> {
             MediaMetadataRetriever retriever = new MediaMetadataRetriever();
             Bitmap frame = null;
+            List<Bitmap> strip = new ArrayList<>();
             long duration = 0;
+            int displayWidth = 0;
+            int displayHeight = 0;
             String dimensions = "";
             String error = null;
             try {
@@ -994,34 +1211,61 @@ public final class MainActivity extends Activity {
                 if ((rotation == 90 || rotation == 270) && width > 0 && height > 0) {
                     int swap = width; width = height; height = swap;
                 }
+                displayWidth = width;
+                displayHeight = height;
                 dimensions = width > 0 && height > 0 ? width + " × " + height : "Видеофайл";
-                frame = retriever.getScaledFrameAtTime(Math.min(1_000_000L, duration * 500L),
-                        MediaMetadataRetriever.OPTION_CLOSEST, 640, 360);
+                float aspect = width > 0 && height > 0 ? width / (float) height : 16f / 9f;
+                int thumbWidth = aspect >= 1f ? 640 : Math.max(1, Math.round(640 * aspect));
+                int thumbHeight = aspect >= 1f ? Math.max(1, Math.round(640 / aspect)) : 640;
+                long previewTimeUs = Math.min(1_000_000L, Math.max(0L, duration * 500L));
+                frame = retriever.getScaledFrameAtTime(previewTimeUs,
+                        MediaMetadataRetriever.OPTION_CLOSEST, thumbWidth, thumbHeight);
                 if (frame == null) frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST);
+
+                int stripWidth = aspect >= 1f ? 160 : Math.max(1, Math.round(160 * aspect));
+                int stripHeight = aspect >= 1f ? Math.max(1, Math.round(160 / aspect)) : 160;
+                int stripCount = 6;
+                for (int i = 0; i < stripCount; i++) {
+                    long timeUs = duration <= 0 ? 0 : (long) ((duration - 1) * (0.04 + 0.92 * i / (stripCount - 1)) * 1000L);
+                    Bitmap tile = retriever.getScaledFrameAtTime(timeUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST, stripWidth, stripHeight);
+                    if (tile != null) strip.add(tile);
+                }
             } catch (Exception exception) {
                 error = exception.getMessage() == null ? "Не удалось открыть этот видеофайл." : exception.getMessage();
             } finally {
                 try { retriever.release(); } catch (Exception ignored) { }
             }
             Bitmap resultFrame = frame;
+            Bitmap[] resultStrip = strip.toArray(new Bitmap[0]);
             long resultDuration = duration;
+            int resultWidth = displayWidth;
+            int resultHeight = displayHeight;
             String resultDimensions = dimensions;
             String resultError = error;
             mainHandler.post(() -> {
                 if (videoUri == null || !videoUri.equals(uri)) {
                     if (resultFrame != null && !resultFrame.isRecycled()) resultFrame.recycle();
+                    recycleTimelineFrames(resultStrip);
                     return;
                 }
                 loadingVideo = false;
                 if (resultError != null || resultDuration <= 0) {
+                    if (resultFrame != null && !resultFrame.isRecycled()) resultFrame.recycle();
+                    recycleTimelineFrames(resultStrip);
                     renderPage();
                     if (showToast) toast(resultError == null ? "Не удалось определить длительность видео." : resultError);
                     return;
                 }
                 videoDurationMs = resultDuration;
                 videoDimensions = resultDimensions;
+                videoDisplayWidth = resultWidth;
+                videoDisplayHeight = resultHeight;
+                timelineStartMs = 0;
                 if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
                 thumbnail = resultFrame;
+                recycleTimelineFrames(timelineFrames);
+                timelineFrames = resultStrip;
                 if (videoName.isEmpty()) videoName = displayName(uri);
                 renderPage();
                 if (showToast && resultDuration < clipLengthSeconds * 1000L) {
@@ -1119,7 +1363,17 @@ public final class MainActivity extends Activity {
         copy.similarity = source.similarity;
         copy.softness = source.softness;
         copy.overlayScale = source.overlayScale;
+        copy.overlayX = source.overlayX;
+        copy.overlayY = source.overlayY;
+        copy.bannerVolume = source.bannerVolume;
         return copy;
+    }
+
+    private static void recycleTimelineFrames(Bitmap[] frames) {
+        if (frames == null) return;
+        for (Bitmap frame : frames) {
+            if (frame != null && !frame.isRecycled()) frame.recycle();
+        }
     }
 
     private void toast(String message) {
