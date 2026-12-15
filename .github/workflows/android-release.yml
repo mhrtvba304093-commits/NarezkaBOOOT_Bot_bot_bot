@@ -2,6 +2,10 @@ name: Build and publish Android release
 
 on:
   push:
+    branches:
+      - "arena/e48e2ad3-narezkabooot-bot-bot-bot"
+    paths:
+      - ".github/workflows/android-release.yml"
     tags:
       - "v1.2.1"
 
@@ -17,6 +21,7 @@ jobs:
       - name: Check out tagged source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: v1.2.1
           fetch-depth: 0
 
       - name: Set up JDK 17
@@ -36,7 +41,7 @@ jobs:
 
       - name: Verify package and signature
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: v1.2.1
         shell: bash
         run: |
           set -euo pipefail
@@ -50,7 +55,7 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: v1.2.1
         shell: bash
         run: |
           set -euo pipefail
