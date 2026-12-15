@@ -25,7 +25,7 @@ Android-приложение для локального монтажа виде
 
 ## Сборка APK
 
-Проект можно открыть в Android Studio (Android Gradle Plugin 8.6.1, compile SDK 34). Для сборки без Gradle нужен Android SDK с `platforms/android-34`, `build-tools/34.0.0` и JDK 17:
+Проект можно открыть в Android Studio (Android Gradle Plugin 8.6.1, compile SDK 34). Для сборки из командной строки нужны JDK 17, Gradle 8.9 и Android SDK с `platforms/android-34` и `build-tools/34.0.0`:
 
 ```bash
 export ANDROID_HOME="$HOME/Android/Sdk"
@@ -41,4 +41,4 @@ export JAVA_HOME="/path/to/jdk-17"
 ./scripts/build-apk-background.sh logs
 ```
 
-APK создаётся в `release/narezka-bot-1.2.1-android12+.apk` и подписывается локальным тестовым ключом. Для Google Play настройте собственный `NAREZKA_KEYSTORE`, `NAREZKA_KEY_ALIAS`, `NAREZKA_KEYSTORE_PASSWORD` и `NAREZKA_KEY_PASSWORD`; закрытый ключ нельзя терять или публиковать.
+Скрипт собирает APK стандартным Android Gradle Plugin, затем выравнивает и проверяет подпись. Для версии 1.2.2 файл называется `release/narezka-bot-1.2.2-android12.apk`. По умолчанию используется временный тестовый ключ; для публикаций и установки обновлений поверх предыдущих версий задайте постоянный `NAREZKA_KEYSTORE`, `NAREZKA_KEY_ALIAS`, `NAREZKA_KEYSTORE_PASSWORD` и `NAREZKA_KEY_PASSWORD`. В GitHub Actions для keystore используйте секреты `NAREZKA_KEYSTORE_BASE64`, `NAREZKA_KEY_ALIAS`, `NAREZKA_KEYSTORE_PASSWORD` и `NAREZKA_KEY_PASSWORD`. Закрытый ключ нужно сохранить в надёжном месте и не публиковать.

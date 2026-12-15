@@ -2,12 +2,8 @@ name: Build and publish Android release
 
 on:
   push:
-    branches:
-      - "arena/e48e2ad3-narezkabooot-bot-bot-bot"
-    paths:
-      - ".github/workflows/android-release.yml"
     tags:
-      - "v1.2.1"
+      - "v1.*"
 
 permissions:
   contents: write
@@ -21,7 +17,6 @@ jobs:
       - name: Check out tagged source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: v1.2.1
           fetch-depth: 0
 
       - name: Set up JDK 17
@@ -30,23 +25,35 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: "8.9"
+
       - name: Set up Android SDK tools
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
 
       - name: Install Android 34 build packages
         run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Build APK
+      - name: Build and sign APK
+        env:
+          NAREZKA_KEYSTORE_BASE64: ${{ secrets.NAREZKA_KEYSTORE_BASE64 }}
+          NAREZKA_KEY_ALIAS: ${{ secrets.NAREZKA_KEY_ALIAS }}
+          NAREZKA_KEYSTORE_PASSWORD: ${{ secrets.NAREZKA_KEYSTORE_PASSWORD }}
+          NAREZKA_KEY_PASSWORD: ${{ secrets.NAREZKA_KEY_PASSWORD }}
         run: ./scripts/build-apk.sh
 
       - name: Verify package and signature
         env:
-          RELEASE_TAG: v1.2.1
+          RELEASE_TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          apk="release/narezka-bot-${version}-android12+.apk"
+          source_version="$(sed -n "s/^[[:space:]]*versionName[[:space:]]*'\\([^']*\\)'.*/\\1/p" app/build.gradle | head -n 1)"
+          [[ "$version" == "$source_version" ]] || { echo "Tag version $version does not match app version $source_version." >&2; exit 1; }
+          apk="release/narezka-bot-${version}-android12.apk"
           test -s "$apk"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$apk"
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" | grep -F "versionName='${version}'"
@@ -55,28 +62,27 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: v1.2.1
+          RELEASE_TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
-          apk="release/narezka-bot-${version}-android12+.apk"
+          apk="release/narezka-bot-${version}-android12.apk"
           notes="$RUNNER_TEMP/release-notes.md"
           cat > "$notes" <<'EOF'
-          ## Что нового
+          ## Что изменено
 
-          - Стабилизирован холодный запуск: видео и баннер не декодируются автоматически при открытии приложения.
-          - Предыдущую сессию можно продолжить по кнопке; превью баннера загружается при открытии вкладки «Оверлей».
-          - Снижено потребление памяти при обработке видео и аудио, уменьшена нагрузка при построении таймлайна.
-          - Исправлена обработка повреждённых/несовместимых настроек и добавлена безопасная обработка кадров высокого разрешения.
+          - APK пересобран стандартным Android Gradle Plugin вместо ручной упаковки ресурсов и DEX.
+          - Сохранены исправления запуска и снижения потребления памяти из версии 1.2.1.
+          - Имя файла APK упрощено для надёжного скачивания на Android.
 
           ## Совместимость
 
           Android 12 (API 31) или новее.
 
-          ## Важно при обновлении
+          ## Установка и подпись
 
-          Эта сборка подписана локальным тестовым ключом, отличающимся от ключа предыдущих APK. Для установки поверх старой версии может потребоваться сначала сохранить нужные данные и удалить приложение.
+          В тестовых сборках используются разные ключи подписи. Чтобы установить эту версию поверх прежней, удалите старую версию приложения и затем установите APK; перед удалением сохраните нужные данные. Для стабильных обновлений без удаления настройте постоянный keystore в секретах репозитория.
           EOF
           printf '\nAPK SHA-256: `%s`\n' "$(sha256sum "$apk" | cut -d' ' -f1)" >> "$notes"
 
