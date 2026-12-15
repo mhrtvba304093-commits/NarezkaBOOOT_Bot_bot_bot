@@ -41,4 +41,4 @@ export JAVA_HOME="/path/to/jdk-17"
 ./scripts/build-apk-background.sh logs
 ```
 
-APK создаётся в `release/narezka-bot-1.2.0-android12+.apk` и подписывается локальным тестовым ключом. Для Google Play настройте собственный `NAREZKA_KEYSTORE`, `NAREZKA_KEY_ALIAS`, `NAREZKA_KEYSTORE_PASSWORD` и `NAREZKA_KEY_PASSWORD`; закрытый ключ нельзя терять или публиковать.
+APK создаётся в `release/narezka-bot-1.2.1-android12+.apk` и подписывается локальным тестовым ключом. Для Google Play настройте собственный `NAREZKA_KEYSTORE`, `NAREZKA_KEY_ALIAS`, `NAREZKA_KEYSTORE_PASSWORD` и `NAREZKA_KEY_PASSWORD`; закрытый ключ нельзя терять или публиковать.

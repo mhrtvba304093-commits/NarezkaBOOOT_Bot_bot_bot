@@ -28,6 +28,8 @@ final class TimelineStripView extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Rect sourceRect = new Rect();
     private final RectF targetRect = new RectF();
+    private final RectF boundsRect = new RectF();
+    private final RectF handleRect = new RectF();
     private final List<EditSegment> segments = new ArrayList<>();
     private Bitmap[] frames = new Bitmap[0];
     private long durationMs;
@@ -87,10 +89,10 @@ final class TimelineStripView extends View {
         if (width <= 0f || height <= 0f) return;
         float density = getResources().getDisplayMetrics().density;
         float radius = Math.min(height * 0.18f, 8f * density);
-        RectF bounds = new RectF(0f, 0f, width, height);
+        boundsRect.set(0f, 0f, width, height);
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(0xFF111923);
-        canvas.drawRoundRect(bounds, radius, radius, paint);
+        canvas.drawRoundRect(boundsRect, radius, radius, paint);
 
         if (frames.length > 0) {
             float tileWidth = width / frames.length;
@@ -120,10 +122,12 @@ final class TimelineStripView extends View {
                 float handleW = 5f * density;
                 float handleH = height * 0.78f;
                 paint.setColor(0xFFD5FA5C);
-                canvas.drawRoundRect(new RectF(left - handleW / 2f, (height - handleH) / 2f,
-                        left + handleW / 2f, (height + handleH) / 2f), handleW, handleW, paint);
-                canvas.drawRoundRect(new RectF(right - handleW / 2f, (height - handleH) / 2f,
-                        right + handleW / 2f, (height + handleH) / 2f), handleW, handleW, paint);
+                handleRect.set(left - handleW / 2f, (height - handleH) / 2f,
+                        left + handleW / 2f, (height + handleH) / 2f);
+                canvas.drawRoundRect(handleRect, handleW, handleW, paint);
+                handleRect.set(right - handleW / 2f, (height - handleH) / 2f,
+                        right + handleW / 2f, (height + handleH) / 2f);
+                canvas.drawRoundRect(handleRect, handleW, handleW, paint);
             }
         }
 

@@ -85,7 +85,7 @@ final class AudioMixer {
         if (totalDurationUs <= 0L || totalDurationUs > 60_000_000L) {
             throw new IllegalArgumentException("Длительность монтажа должна быть не больше 60 секунд.");
         }
-        short[] mixed = new short[outputFrames * OUTPUT_CHANNELS];
+        short[] mixed = null;
         boolean sourceHasAudio = false;
         int destinationFrame = 0;
         for (EditSegment segment : segments) {
@@ -96,6 +96,7 @@ final class AudioMixer {
                     segmentEndUs, segmentStartUs, segmentDurationUs);
             sourceHasAudio |= part.hasAudio;
             if (part.hasAudio) {
+                if (mixed == null) mixed = new short[outputFrames * OUTPUT_CHANNELS];
                 int copyCount = Math.min(part.samples.length,
                         (outputFrames - destinationFrame) * OUTPUT_CHANNELS);
                 System.arraycopy(part.samples, 0, mixed, destinationFrame * OUTPUT_CHANNELS, copyCount);
@@ -109,6 +110,7 @@ final class AudioMixer {
                     0L, bannerDurationUs, 0L, bannerDurationUs);
             bannerHasAudio = banner.hasAudio;
             if (bannerHasAudio) {
+                if (mixed == null) mixed = new short[outputFrames * OUTPUT_CHANNELS];
                 overlayBannerAudio(mixed, banner.samples, outputFrames, adStartsUs,
                         ChromakeySettings.clamp(bannerGain, 0f, 3f));
             }
@@ -127,12 +129,13 @@ final class AudioMixer {
         InputAudio input = null;
         MediaCodec decoder = null;
         int targetFrames = (int) Math.max(1L, timelineDurationUs * OUTPUT_SAMPLE_RATE / 1_000_000L);
-        short[] pcm = new short[targetFrames * OUTPUT_CHANNELS];
+        short[] pcm = null;
         boolean hasAudio = false;
         try {
             input = openAudioInput(context, uri, file);
-            if (input == null) return new DecodedPcm(pcm, false);
+            if (input == null) return new DecodedPcm(new short[0], false);
             hasAudio = true;
+            pcm = new short[targetFrames * OUTPUT_CHANNELS];
             input.extractor.selectTrack(input.trackIndex);
             if (seekStartUs > 0) input.extractor.seekTo(seekStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
             decoder = MediaCodec.createDecoderByType(input.mime);

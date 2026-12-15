@@ -1,6 +1,5 @@
 package com.narezkabot.app;
 
-import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
@@ -8,7 +7,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -55,7 +53,6 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_EXPORT_VIDEO = 12;
     private static final int REQUEST_EXPORT_CHROMA = 13;
     private static final int REQUEST_EXPORT_BATCH = 14;
-    private static final int REQUEST_NOTIFICATION_PERMISSION = 15;
     private static final long PREVIEW_FRAME_STEP_MS = 33L;
     private static final String PREFS_NAME = "narezka-settings";
 
@@ -90,8 +87,11 @@ public final class MainActivity extends Activity {
     private SharedPreferences preferences;
     private ChromakeySettings chromaSettings;
     private Uri videoUri;
+    private Uri pendingRestoredVideoUri;
     private Uri customBannerUri;
     private File bundledBanner;
+    private long bannerPreviewRequestId;
+    private boolean bannerPreviewLoading;
     private Bitmap thumbnail;
     private Bitmap[] timelineFrames = new Bitmap[0];
     private List<EditSegment> editSegments = new ArrayList<>();
@@ -152,21 +152,28 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         chromaSettings = ChromakeySettings.load(preferences);
-        exporting = preferences.getBoolean("render_running", false);
+        exporting = readBooleanPreference(preferences, "render_running", false);
         if (exporting) {
-            jobProgress = preferences.getInt("render_progress", 0);
-            jobMessage = preferences.getString("render_message", "Рендер выполняется в фоне…");
+            jobProgress = readIntPreference(preferences, "render_progress", 0);
+            jobMessage = readStringPreference(preferences, "render_message", "Рендер выполняется в фоне…");
+            if (jobMessage == null) jobMessage = "Рендер выполняется в фоне…";
         }
-        clipLengthSeconds = preferences.getInt("clip_length", 30);
+        clipLengthSeconds = readIntPreference(preferences, "clip_length", 30);
         if (clipLengthSeconds != 30 && clipLengthSeconds != 60) clipLengthSeconds = 30;
-        outputAspectMode = preferences.getInt("output_aspect", VideoExporter.ASPECT_SOURCE);
+        outputAspectMode = readIntPreference(preferences, "output_aspect", VideoExporter.ASPECT_SOURCE);
         if (outputAspectMode < VideoExporter.ASPECT_SOURCE || outputAspectMode > VideoExporter.ASPECT_16_9) {
             outputAspectMode = VideoExporter.ASPECT_SOURCE;
         }
-        String savedVideo = preferences.getString("video_uri", null);
-        String savedBanner = preferences.getString("banner_uri", null);
-        if (savedVideo != null) videoUri = Uri.parse(savedVideo);
-        if (savedBanner != null) customBannerUri = Uri.parse(savedBanner);
+        String savedVideo = readStringPreference(preferences, "video_uri", null);
+        String savedBanner = readStringPreference(preferences, "banner_uri", null);
+        try {
+            if (savedVideo != null && !savedVideo.trim().isEmpty()) pendingRestoredVideoUri = Uri.parse(savedVideo);
+            if (savedBanner != null && !savedBanner.trim().isEmpty()) customBannerUri = Uri.parse(savedBanner);
+        } catch (RuntimeException invalidSavedUri) {
+            preferences.edit().remove("video_uri").remove("banner_uri").apply();
+            pendingRestoredVideoUri = null;
+            customBannerUri = null;
+        }
 
         Window window = getWindow();
         window.setStatusBarColor(BG);
@@ -195,24 +202,23 @@ public final class MainActivity extends Activity {
         root.addView(timelinePanel, new LinearLayout.LayoutParams(-1, -2));
 
         renderPage();
-        startBundledBannerLoad();
-        if (videoUri != null) loadVideoInfo(videoUri, false);
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATION_PERMISSION);
-        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        IntentFilter filter = new IntentFilter(VideoRenderService.ACTION_PROGRESS);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(renderReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(renderReceiver, filter);
-        renderReceiverRegistered = true;
-        boolean running = preferences.getBoolean("render_running", false);
-        String message = preferences.getString("render_message", "");
-        int progress = preferences.getInt("render_progress", 0);
-        if (running != exporting || !message.equals(jobMessage)) {
+        if (!renderReceiverRegistered) {
+            IntentFilter filter = new IntentFilter(VideoRenderService.ACTION_PROGRESS);
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(renderReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(renderReceiver, filter);
+            renderReceiverRegistered = true;
+        }
+        boolean running = readBooleanPreference(preferences, "render_running", false);
+        String message = readStringPreference(preferences, "render_message", "");
+        if (message == null) message = "";
+        String currentMessage = jobMessage == null ? "" : jobMessage;
+        int progress = readIntPreference(preferences, "render_progress", 0);
+        if (running != exporting || !message.equals(currentMessage)) {
             exporting = running;
             jobMessage = message;
             jobProgress = progress;
@@ -234,6 +240,8 @@ public final class MainActivity extends Activity {
         mainHandler.removeCallbacks(previewFrameTask);
         mainHandler.removeCallbacks(previewRefreshRunnable);
         previewFrameRequestId++;
+        bannerPreviewRequestId++;
+        bannerPreviewLoading = false;
         super.onDestroy();
         worker.shutdownNow();
         previewWorker.shutdownNow();
@@ -283,6 +291,10 @@ public final class MainActivity extends Activity {
         if (currentTab == tab) return;
         currentTab = tab;
         renderPage();
+        if (tab == 1 && !bannerPreviewLoading
+                && (rawBannerPreview == null || rawBannerPreview.isRecycled())) {
+            loadCurrentBannerPreview();
+        }
     }
 
     private void renderPage() {
@@ -455,17 +467,41 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void resumeLastVideo() {
+        if (pendingRestoredVideoUri == null || loadingVideo) return;
+        videoUri = pendingRestoredVideoUri;
+        pendingRestoredVideoUri = null;
+        videoName = "";
+        videoDurationMs = 0L;
+        videoDisplayWidth = 0;
+        videoDisplayHeight = 0;
+        loadingVideo = true;
+        renderPage();
+        loadVideoInfo(videoUri, true);
+    }
+
     private void renderHome() {
         if (videoUri == null) {
             TextView title = text("Редактор", 25, PRIMARY, true);
             content.addView(title, margin(0, 0, 0, 14));
-            TextView choose = button("＋  Выбрать видео", true);
+            if (pendingRestoredVideoUri != null) {
+                TextView resume = button("Продолжить прошлую сессию", false);
+                resume.setOnClickListener(v -> resumeLastVideo());
+                content.addView(resume, margin(0, 0, 0, 8));
+            }
+            TextView choose = button(pendingRestoredVideoUri == null
+                    ? "＋  Выбрать видео" : "＋  Выбрать другое видео", true);
             choose.setOnClickListener(v -> openVideoPicker(REQUEST_PICK_VIDEO));
             content.addView(choose, new LinearLayout.LayoutParams(-1, dp(54)));
             if (loadingVideo) {
                 TextView loading = text("Открываем видео…", 11, SECONDARY, false);
                 content.addView(loading, margin(0, 12, 0, 0));
             }
+            return;
+        }
+        if (loadingVideo && videoDurationMs <= 0L) {
+            TextView loading = text("Открываем видео…", 13, SECONDARY, false);
+            content.addView(loading, margin(0, 10, 0, 0));
             return;
         }
 
@@ -1195,6 +1231,7 @@ public final class MainActivity extends Activity {
             } catch (Exception ignored) { }
             if (requestCode == REQUEST_PICK_VIDEO) {
                 videoUri = uri;
+                pendingRestoredVideoUri = null;
                 preferences.edit().putString("video_uri", uri.toString()).apply();
                 highlights.clear();
                 loadingVideo = true;
@@ -1211,7 +1248,7 @@ public final class MainActivity extends Activity {
                 thumbnail = null;
                 recycleTimelineFrames(timelineFrames);
                 timelineFrames = new Bitmap[0];
-                videoName = displayName(uri);
+                videoName = "";
                 renderPage();
                 loadVideoInfo(uri, true);
             } else {
@@ -1240,6 +1277,7 @@ public final class MainActivity extends Activity {
 
     private void loadVideoInfo(Uri uri, boolean showToast) {
         loadingVideo = true;
+        final String knownName = videoName;
         worker.execute(() -> {
             MediaMetadataRetriever retriever = new MediaMetadataRetriever();
             Bitmap frame = null;
@@ -1268,14 +1306,21 @@ public final class MainActivity extends Activity {
                 float aspect = width > 0 && height > 0 ? width / (float) height : 16f / 9f;
                 int thumbWidth = aspect >= 1f ? 640 : Math.max(1, Math.round(640 * aspect));
                 int thumbHeight = aspect >= 1f ? Math.max(1, Math.round(640 / aspect)) : 640;
-                long previewTimeUs = 0L;
-                frame = retriever.getScaledFrameAtTime(previewTimeUs,
+                frame = retriever.getScaledFrameAtTime(0L,
                         MediaMetadataRetriever.OPTION_CLOSEST, thumbWidth, thumbHeight);
-                if (frame == null) frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST);
+                if (frame == null) {
+                    long retryTimeUs = duration > 1L ? Math.min(500L, duration - 1L) * 1000L : 0L;
+                    float retryScale = Math.min(1f, 320f / Math.max(thumbWidth, thumbHeight));
+                    int retryWidth = Math.max(1, Math.round(thumbWidth * retryScale));
+                    int retryHeight = Math.max(1, Math.round(thumbHeight * retryScale));
+                    frame = retriever.getScaledFrameAtTime(retryTimeUs,
+                            MediaMetadataRetriever.OPTION_CLOSEST, retryWidth, retryHeight);
+                }
+                if (frame == null) throw new IOException("Не удалось создать миниатюру видео.");
 
-                int stripWidth = aspect >= 1f ? 160 : Math.max(1, Math.round(160 * aspect));
-                int stripHeight = aspect >= 1f ? Math.max(1, Math.round(160 / aspect)) : 160;
-                int stripCount = 6;
+                int stripWidth = aspect >= 1f ? 128 : Math.max(1, Math.round(128 * aspect));
+                int stripHeight = aspect >= 1f ? Math.max(1, Math.round(128 / aspect)) : 128;
+                int stripCount = 4;
                 for (int i = 0; i < stripCount; i++) {
                     long timeUs = duration <= 0 ? 0 : (long) ((duration - 1) * (0.04 + 0.92 * i / (stripCount - 1)) * 1000L);
                     Bitmap tile = retriever.getScaledFrameAtTime(timeUs,
@@ -1287,6 +1332,9 @@ public final class MainActivity extends Activity {
             } finally {
                 try { retriever.release(); } catch (Exception ignored) { }
             }
+            String resolvedName = knownName;
+            if (error == null && (resolvedName == null || resolvedName.isEmpty())) resolvedName = displayName(uri);
+            final String resultVideoName = resolvedName == null ? "Видео" : resolvedName;
             Bitmap resultFrame = frame;
             Bitmap[] resultStrip = strip.toArray(new Bitmap[0]);
             long resultDuration = duration;
@@ -1295,17 +1343,27 @@ public final class MainActivity extends Activity {
             int resultHeight = displayHeight;
             String resultError = error;
             mainHandler.post(() -> {
-                if (videoUri == null || !videoUri.equals(uri)) {
+                if (isFinishing() || isDestroyed() || videoUri == null || !videoUri.equals(uri)) {
                     if (resultFrame != null && !resultFrame.isRecycled()) resultFrame.recycle();
                     recycleTimelineFrames(resultStrip);
                     return;
                 }
                 loadingVideo = false;
-                if (resultError != null || resultDuration <= 0) {
+                if (resultError != null || resultDuration <= 0 || resultFrame == null) {
                     if (resultFrame != null && !resultFrame.isRecycled()) resultFrame.recycle();
                     recycleTimelineFrames(resultStrip);
+                    videoUri = null;
+                    pendingRestoredVideoUri = null;
+                    videoName = "";
+                    videoDurationMs = 0L;
+                    videoDisplayWidth = 0;
+                    videoDisplayHeight = 0;
+                    editSegments.clear();
+                    selectedSegmentIndex = 0;
+                    preferences.edit().remove("video_uri").apply();
                     renderPage();
-                    if (showToast) toast(resultError == null ? "Не удалось определить длительность видео." : resultError);
+                    if (showToast) toast(resultError == null
+                            ? "Не удалось открыть видеофайл." : resultError);
                     return;
                 }
                 videoDurationMs = resultDuration;
@@ -1320,7 +1378,7 @@ public final class MainActivity extends Activity {
                 thumbnail = resultFrame;
                 recycleTimelineFrames(timelineFrames);
                 timelineFrames = resultStrip;
-                if (videoName.isEmpty()) videoName = displayName(uri);
+                if (videoName.isEmpty()) videoName = resultVideoName;
                 renderPage();
                 if (showToast && resultDuration < clipLengthSeconds * 1000L) {
                     toast("Короткое видео: выбран весь ролик.");
@@ -1329,52 +1387,49 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void startBundledBannerLoad() {
-        worker.execute(() -> {
-            File file = null;
-            try { file = ensureBundledBanner(); } catch (Exception ignored) { }
-            File readyFile = file;
-            mainHandler.post(() -> {
-                bundledBanner = readyFile;
-                loadCurrentBannerPreview();
-            });
-        });
-    }
-
     private void loadCurrentBannerPreview() {
+        if (isFinishing() || isDestroyed()) return;
         final Uri selectedBanner = customBannerUri;
-        worker.execute(() -> {
-            Bitmap preview = null;
-            File defaultFile = null;
-            try {
-                MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        final long requestId = ++bannerPreviewRequestId;
+        bannerPreviewLoading = true;
+        try {
+            worker.execute(() -> {
+                Bitmap preview = null;
+                File defaultFile = null;
                 try {
-                    if (selectedBanner != null) retriever.setDataSource(this, selectedBanner);
-                    else {
-                        defaultFile = ensureBundledBanner();
-                        retriever.setDataSource(defaultFile.getAbsolutePath());
+                    MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+                    try {
+                        if (selectedBanner != null) retriever.setDataSource(this, selectedBanner);
+                        else {
+                            defaultFile = ensureBundledBanner();
+                            retriever.setDataSource(defaultFile.getAbsolutePath());
+                        }
+                        preview = retriever.getScaledFrameAtTime(2_000_000L,
+                                MediaMetadataRetriever.OPTION_CLOSEST, 270, 480);
+                        if (preview == null) preview = retriever.getScaledFrameAtTime(0L,
+                                MediaMetadataRetriever.OPTION_CLOSEST, 270, 480);
+                    } finally {
+                        retriever.release();
                     }
-                    preview = retriever.getScaledFrameAtTime(2_000_000L,
-                            MediaMetadataRetriever.OPTION_CLOSEST, 270, 480);
-                    if (preview == null) preview = retriever.getScaledFrameAtTime(0,
-                            MediaMetadataRetriever.OPTION_CLOSEST, 270, 480);
-                } finally {
-                    retriever.release();
-                }
-            } catch (Exception ignored) { }
-            Bitmap readyPreview = preview;
-            File readyDefaultFile = defaultFile;
-            mainHandler.post(() -> {
-                if (selectedBanner == null) bundledBanner = readyDefaultFile;
-                if (selectedBanner == null ? customBannerUri != null : !selectedBanner.equals(customBannerUri)) {
-                    if (readyPreview != null && !readyPreview.isRecycled()) readyPreview.recycle();
-                    return;
-                }
-                if (rawBannerPreview != null && !rawBannerPreview.isRecycled()) rawBannerPreview.recycle();
-                rawBannerPreview = readyPreview;
-                if (currentTab == 1) refreshChromaPreview();
+                } catch (Exception ignored) { }
+                final Bitmap readyPreview = preview;
+                final File readyDefaultFile = defaultFile;
+                mainHandler.post(() -> {
+                    if (requestId != bannerPreviewRequestId || isFinishing() || isDestroyed()
+                            || (selectedBanner == null ? customBannerUri != null : !selectedBanner.equals(customBannerUri))) {
+                        if (readyPreview != null && !readyPreview.isRecycled()) readyPreview.recycle();
+                        return;
+                    }
+                    bannerPreviewLoading = false;
+                    if (selectedBanner == null) bundledBanner = readyDefaultFile;
+                    if (rawBannerPreview != null && !rawBannerPreview.isRecycled()) rawBannerPreview.recycle();
+                    rawBannerPreview = readyPreview;
+                    if (currentTab == 1) refreshChromaPreview();
+                });
             });
-        });
+        } catch (RuntimeException rejected) {
+            if (requestId == bannerPreviewRequestId) bannerPreviewLoading = false;
+        }
     }
 
     private File ensureBundledBanner() throws IOException {
@@ -1400,7 +1455,9 @@ public final class MainActivity extends Activity {
             }
         } catch (Exception ignored) {
         } finally {
-            if (cursor != null) cursor.close();
+            if (cursor != null) {
+                try { cursor.close(); } catch (Exception ignored) { }
+            }
         }
         return "Выбранное видео";
     }
@@ -1443,6 +1500,21 @@ public final class MainActivity extends Activity {
     private String formatPreciseTime(long millis) {
         long safeMillis = Math.max(0L, millis);
         return formatTime(safeMillis) + String.format(Locale.US, ".%03d", safeMillis % 1000L);
+    }
+
+    private static int readIntPreference(SharedPreferences preferences, String key, int fallback) {
+        try { return preferences.getInt(key, fallback); }
+        catch (ClassCastException ignored) { return fallback; }
+    }
+
+    private static boolean readBooleanPreference(SharedPreferences preferences, String key, boolean fallback) {
+        try { return preferences.getBoolean(key, fallback); }
+        catch (ClassCastException ignored) { return fallback; }
+    }
+
+    private static String readStringPreference(SharedPreferences preferences, String key, String fallback) {
+        try { return preferences.getString(key, fallback); }
+        catch (ClassCastException ignored) { return fallback; }
     }
 
     private static long parseLong(String value, long fallback) {

@@ -23,14 +23,24 @@ final class ChromakeySettings {
 
     static ChromakeySettings load(SharedPreferences preferences) {
         ChromakeySettings settings = new ChromakeySettings();
-        settings.keyColor = preferences.getInt("chroma_color", DEFAULT_COLOR);
-        settings.similarity = clamp(preferences.getFloat("chroma_similarity", DEFAULT_SIMILARITY), 0.02f, 0.8f);
-        settings.softness = clamp(preferences.getFloat("chroma_softness", DEFAULT_SOFTNESS), 0.005f, 0.4f);
-        settings.overlayScale = clamp(preferences.getFloat("overlay_scale", DEFAULT_OVERLAY_SCALE), 0.45f, 1.0f);
-        settings.overlayX = clamp(preferences.getFloat("overlay_x", 0.5f), 0f, 1f);
-        settings.overlayY = clamp(preferences.getFloat("overlay_y", 0.5f), 0f, 1f);
-        settings.bannerVolume = clamp(preferences.getFloat("banner_volume", DEFAULT_BANNER_VOLUME), 0f, 3f);
+        settings.keyColor = safeInt(preferences, "chroma_color", DEFAULT_COLOR);
+        settings.similarity = clamp(safeFloat(preferences, "chroma_similarity", DEFAULT_SIMILARITY), 0.02f, 0.8f);
+        settings.softness = clamp(safeFloat(preferences, "chroma_softness", DEFAULT_SOFTNESS), 0.005f, 0.4f);
+        settings.overlayScale = clamp(safeFloat(preferences, "overlay_scale", DEFAULT_OVERLAY_SCALE), 0.45f, 1.0f);
+        settings.overlayX = clamp(safeFloat(preferences, "overlay_x", 0.5f), 0f, 1f);
+        settings.overlayY = clamp(safeFloat(preferences, "overlay_y", 0.5f), 0f, 1f);
+        settings.bannerVolume = clamp(safeFloat(preferences, "banner_volume", DEFAULT_BANNER_VOLUME), 0f, 3f);
         return settings;
+    }
+
+    private static int safeInt(SharedPreferences preferences, String key, int fallback) {
+        try { return preferences.getInt(key, fallback); }
+        catch (ClassCastException ignored) { return fallback; }
+    }
+
+    private static float safeFloat(SharedPreferences preferences, String key, float fallback) {
+        try { return preferences.getFloat(key, fallback); }
+        catch (ClassCastException ignored) { return fallback; }
     }
 
     void save(SharedPreferences preferences) {
@@ -70,6 +80,7 @@ final class ChromakeySettings {
     }
 
     static float clamp(float value, float min, float max) {
+        if (Float.isNaN(value) || Float.isInfinite(value)) return min;
         return Math.max(min, Math.min(max, value));
     }
 }

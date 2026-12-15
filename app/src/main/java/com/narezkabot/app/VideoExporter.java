@@ -189,8 +189,10 @@ final class VideoExporter {
                         Math.max(edit.startMs * 1000L, edit.endMs * 1000L - 1L));
                 Bitmap sourceFrame = source.getScaledFrameAtTime(sourceTimeUs,
                         MediaMetadataRetriever.OPTION_CLOSEST, requestWidth, requestHeight);
-                if (sourceFrame == null) sourceFrame = source.getFrameAtTime(sourceTimeUs, MediaMetadataRetriever.OPTION_CLOSEST);
-                if (sourceFrame == null) throw new IllegalStateException("Не удалось прочитать кадр на отметке " + (relativeTimeUs / 1_000_000f) + " с.");
+                if (sourceFrame == null) {
+                    throw new IllegalStateException("Не удалось безопасно декодировать кадр на отметке "
+                            + (relativeTimeUs / 1_000_000f) + " с.");
+                }
 
                 if (rotateSourceFrames) sourceFrame = rotate(sourceFrame, rotation);
                 Bitmap bannerFrame = null;
