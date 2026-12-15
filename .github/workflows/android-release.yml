@@ -2,6 +2,10 @@ name: Build and publish Android release
 
 on:
   push:
+    branches:
+      - "arena/e48e2ad3-narezkabooot-bot-bot-bot"
+    paths:
+      - ".github/workflows/android-release.yml"
     tags:
       - "v1.*"
 
@@ -14,10 +18,25 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Check out tagged source
+      - name: Check out release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
+
+      - name: Read release version
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n "s/^[[:space:]]*versionName[[:space:]]*'\\([^']*\\)'.*/\\1/p" app/build.gradle | head -n 1)"
+          test -n "$version"
+          tag="v${version}"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Pushed tag $GITHUB_REF_NAME does not match app version $version." >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
@@ -37,37 +56,39 @@ jobs:
         run: sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
 
       - name: Build and sign APK
+        id: build
         env:
           NAREZKA_KEYSTORE_BASE64: ${{ secrets.NAREZKA_KEYSTORE_BASE64 }}
           NAREZKA_KEY_ALIAS: ${{ secrets.NAREZKA_KEY_ALIAS }}
           NAREZKA_KEYSTORE_PASSWORD: ${{ secrets.NAREZKA_KEYSTORE_PASSWORD }}
           NAREZKA_KEY_PASSWORD: ${{ secrets.NAREZKA_KEY_PASSWORD }}
-        run: ./scripts/build-apk.sh
+        shell: bash
+        run: |
+          set -o pipefail
+          ./scripts/build-apk.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Verify package and signature
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION_NAME: ${{ steps.release.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          source_version="$(sed -n "s/^[[:space:]]*versionName[[:space:]]*'\\([^']*\\)'.*/\\1/p" app/build.gradle | head -n 1)"
-          [[ "$version" == "$source_version" ]] || { echo "Tag version $version does not match app version $source_version." >&2; exit 1; }
-          apk="release/narezka-bot-${version}-android12.apk"
+          apk="release/narezka-bot-${VERSION_NAME}-android12.apk"
           test -s "$apk"
           "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$apk"
-          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" | grep -F "versionName='${version}'"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk" | grep -F "versionName='${VERSION_NAME}'"
           sha256sum "$apk"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          VERSION_NAME: ${{ steps.release.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          apk="release/narezka-bot-${version}-android12.apk"
+          apk="release/narezka-bot-${VERSION_NAME}-android12.apk"
           notes="$RUNNER_TEMP/release-notes.md"
           cat > "$notes" <<'EOF'
           ## Что изменено
@@ -96,3 +117,19 @@ jobs:
               --notes-file "$notes"
           fi
           gh release view "$RELEASE_TAG" --json url,tagName,name,isDraft,assets
+
+      - name: Show build failure details
+        if: failure() && steps.build.outcome == 'failure'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$RUNNER_TEMP/build.log" ]]; then
+            {
+              echo '### Android build failure details'
+              echo '```text'
+              tail -n 45 "$RUNNER_TEMP/build.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            details="$(tail -n 25 "$RUNNER_TEMP/build.log" | tr '\r\n' '  ' | cut -c1-3500)"
+            printf '::error title=Android build failure details::%s\n' "$details"
+          fi
