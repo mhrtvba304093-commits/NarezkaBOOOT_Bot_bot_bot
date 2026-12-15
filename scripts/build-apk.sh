@@ -45,7 +45,7 @@ sed 's@<manifest xmlns:android="http://schemas.android.com/apk/res/android">@<ma
   -A "$APP/src/main/assets" \
   -I "$ANDROID_JAR" \
   --min-sdk-version 31 --target-sdk-version 34 \
-  --version-code 2 --version-name 1.1.0 --replace-version \
+  --version-code 3 --version-name 1.2.0 --replace-version \
   -0 mp4 \
   -F "$WORK/base.apk"
 
@@ -79,7 +79,7 @@ if [[ ! -f "$KEYSTORE" ]]; then
     -dname "CN=Narezka Bot, OU=Local Build, O=Narezka, L=Homyel, ST=Homyel Voblast, C=BY" >/dev/null
 fi
 
-APK="$OUT/narezka-bot-1.1.0-android12+.apk"
+APK="$OUT/narezka-bot-1.2.0-android12+.apk"
 "$BUILD_TOOLS/apksigner" sign \
   --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
   --ks-pass "pass:$STORE_PASS" --key-pass "pass:$KEY_PASS" \

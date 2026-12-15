@@ -57,7 +57,7 @@ case "$command" in
       result="$(cat "$STATUS_FILE")"
       if [[ "$result" == "0" ]]; then
         echo "APK build completed successfully."
-        echo "APK: $ROOT/release/narezka-bot-1.1.0-android12+.apk"
+        echo "APK: $ROOT/release/narezka-bot-1.2.0-android12+.apk"
         echo "Log: $LOG_FILE"
         exit 0
       fi

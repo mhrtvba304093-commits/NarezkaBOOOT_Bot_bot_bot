@@ -32,7 +32,9 @@ public final class VideoRenderService extends Service {
     static final String EXTRA_TREE = "tree";
     static final String EXTRA_STARTS = "starts";
     static final String EXTRA_SCORES = "scores";
+    static final String EXTRA_ENDS = "ends";
     static final String EXTRA_LENGTH = "length";
+    static final String EXTRA_ASPECT = "aspect";
     static final String EXTRA_KEY_COLOR = "key_color";
     static final String EXTRA_SIMILARITY = "similarity";
     static final String EXTRA_SOFTNESS = "softness";
@@ -53,17 +55,28 @@ public final class VideoRenderService extends Service {
     private long lastNotificationAt;
 
     static Intent singleIntent(Context context, Uri source, Uri banner, Uri output,
-                               Highlight highlight, int length, ChromakeySettings settings) {
-        Intent intent = baseIntent(context, MODE_SINGLE, source, banner, length, settings);
+                               List<EditSegment> segments, int aspectMode, ChromakeySettings settings) {
+        Intent intent = baseIntent(context, MODE_SINGLE, source, banner, 0, aspectMode, settings);
         intent.putExtra(EXTRA_OUTPUT, output.toString());
-        intent.putExtra(EXTRA_STARTS, new long[]{highlight.startMs});
-        intent.putExtra(EXTRA_SCORES, new int[]{highlight.score});
+        long[] starts = new long[segments.size()];
+        long[] ends = new long[segments.size()];
+        for (int i = 0; i < segments.size(); i++) {
+            starts[i] = segments.get(i).startMs;
+            ends[i] = segments.get(i).endMs;
+        }
+        intent.putExtra(EXTRA_STARTS, starts);
+        intent.putExtra(EXTRA_ENDS, ends);
         return intent;
     }
 
     static Intent batchIntent(Context context, Uri source, Uri banner, Uri tree,
                               List<Highlight> highlights, int length, ChromakeySettings settings) {
-        Intent intent = baseIntent(context, MODE_BATCH, source, banner, length, settings);
+        return batchIntent(context, source, banner, tree, highlights, length, VideoExporter.ASPECT_SOURCE, settings);
+    }
+
+    static Intent batchIntent(Context context, Uri source, Uri banner, Uri tree,
+                              List<Highlight> highlights, int length, int aspectMode, ChromakeySettings settings) {
+        Intent intent = baseIntent(context, MODE_BATCH, source, banner, length, aspectMode, settings);
         intent.putExtra(EXTRA_TREE, tree.toString());
         long[] starts = new long[highlights.size()];
         int[] scores = new int[highlights.size()];
@@ -77,12 +90,13 @@ public final class VideoRenderService extends Service {
     }
 
     private static Intent baseIntent(Context context, String mode, Uri source, Uri banner,
-                                     int length, ChromakeySettings settings) {
+                                     int length, int aspectMode, ChromakeySettings settings) {
         Intent intent = new Intent(context, VideoRenderService.class);
         intent.putExtra(EXTRA_MODE, mode);
         intent.putExtra(EXTRA_SOURCE, source.toString());
         if (banner != null) intent.putExtra(EXTRA_BANNER, banner.toString());
         intent.putExtra(EXTRA_LENGTH, length);
+        intent.putExtra(EXTRA_ASPECT, aspectMode);
         intent.putExtra(EXTRA_KEY_COLOR, settings.keyColor);
         intent.putExtra(EXTRA_SIMILARITY, settings.similarity);
         intent.putExtra(EXTRA_SOFTNESS, settings.softness);
@@ -138,15 +152,18 @@ public final class VideoRenderService extends Service {
             int length = intent.getIntExtra(EXTRA_LENGTH, 30);
             ChromakeySettings settings = settingsFromIntent(intent);
             long[] starts = intent.getLongArrayExtra(EXTRA_STARTS);
+            long[] ends = intent.getLongArrayExtra(EXTRA_ENDS);
             int[] scores = intent.getIntArrayExtra(EXTRA_SCORES);
-            if (starts == null || starts.length == 0) throw new IllegalArgumentException("Нет клипов для экспорта.");
+            int aspectMode = intent.getIntExtra(EXTRA_ASPECT, VideoExporter.ASPECT_SOURCE);
+            if (starts == null || starts.length == 0) throw new IllegalArgumentException("Нет фрагментов для экспорта.");
             File bundledBanner = ensureBundledBanner();
 
             if (MODE_SINGLE.equals(intent.getStringExtra(EXTRA_MODE))) {
+                if (ends == null || ends.length != starts.length) throw new IllegalArgumentException("В монтаже нет границ фрагментов.");
+                List<EditSegment> edits = new ArrayList<>();
+                for (int i = 0; i < starts.length; i++) edits.add(new EditSegment(starts[i], ends[i]));
                 Uri outputUri = Uri.parse(intent.getStringExtra(EXTRA_OUTPUT));
-                Highlight highlight = new Highlight(starts[0], starts[0] + length * 1000L,
-                        scores == null || scores.length == 0 ? 50 : scores[0]);
-                VideoExporter.export(this, sourceUri, bannerUri, bundledBanner, outputUri, highlight, length, settings,
+                VideoExporter.export(this, sourceUri, bannerUri, bundledBanner, outputUri, edits, aspectMode, settings,
                         (progress, message) -> publish(progress, message, true));
                 success = true;
                 finalMessage = "Клип готов · видео сохранено";
@@ -164,7 +181,10 @@ public final class VideoRenderService extends Service {
                         Highlight highlight = new Highlight(starts[i], starts[i] + length * 1000L,
                                 scores == null || i >= scores.length ? 50 : scores[i]);
                         final int clipIndex = i;
-                        VideoExporter.export(this, sourceUri, bannerUri, bundledBanner, output, highlight, length, settings,
+                        List<EditSegment> oneSegment = new ArrayList<>();
+                        oneSegment.add(new EditSegment(highlight.startMs, highlight.endMs));
+                        VideoExporter.export(this, sourceUri, bannerUri, bundledBanner, output,
+                                oneSegment, aspectMode, settings,
                                 (progress, message) -> publish((clipIndex * 100 + progress) / starts.length,
                                         "Клип " + (clipIndex + 1) + " / " + starts.length + " · " + message, true));
                         completed++;

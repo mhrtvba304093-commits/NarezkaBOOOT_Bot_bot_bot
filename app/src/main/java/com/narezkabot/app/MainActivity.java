@@ -56,6 +56,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_EXPORT_CHROMA = 13;
     private static final int REQUEST_EXPORT_BATCH = 14;
     private static final int REQUEST_NOTIFICATION_PERMISSION = 15;
+    private static final long PREVIEW_FRAME_STEP_MS = 33L;
     private static final String PREFS_NAME = "narezka-settings";
 
     private static final int BG = Color.rgb(9, 13, 19);
@@ -69,6 +70,7 @@ public final class MainActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService previewWorker = Executors.newSingleThreadExecutor();
     private final BroadcastReceiver renderReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             exporting = intent.getBooleanExtra("running", false);
@@ -92,7 +94,14 @@ public final class MainActivity extends Activity {
     private File bundledBanner;
     private Bitmap thumbnail;
     private Bitmap[] timelineFrames = new Bitmap[0];
-    private long timelineStartMs;
+    private List<EditSegment> editSegments = new ArrayList<>();
+    private int selectedSegmentIndex;
+    private long playheadMs;
+    private long previewFrameStepMs = PREVIEW_FRAME_STEP_MS;
+    private volatile long previewFrameRequestId;
+    private long pendingPreviewTimeMs;
+    private final Runnable previewFrameTask = this::decodePreviewFrameRequest;
+    private int outputAspectMode;
     private int videoDisplayWidth;
     private int videoDisplayHeight;
     private Bitmap rawBannerPreview;
@@ -107,17 +116,18 @@ public final class MainActivity extends Activity {
     private int jobProgress;
     private String jobMessage = "";
     private List<Highlight> highlights = new ArrayList<>();
-    private int selectedHighlight;
-    private Highlight pendingExportHighlight;
+    private List<EditSegment> pendingExportSegments = new ArrayList<>();
     private int pendingExportLength;
+    private int pendingExportAspect;
     private ChromakeySettings pendingExportSettings;
 
     private LinearLayout content;
     private LinearLayout timelinePanel;
     private TimelineStripView timelineStripView;
-    private SeekBar timelineSeekBar;
     private TextView timelineTimeView;
-    private TextView selectedHighlightTimeView;
+    private ImageView editorPreviewView;
+    private TextView editorTimeView;
+    private TextView editorSegmentView;
     private FrameLayout chromaPreviewFrame;
     private float dragStartRawX;
     private float dragStartRawY;
@@ -149,6 +159,10 @@ public final class MainActivity extends Activity {
         }
         clipLengthSeconds = preferences.getInt("clip_length", 30);
         if (clipLengthSeconds != 30 && clipLengthSeconds != 60) clipLengthSeconds = 30;
+        outputAspectMode = preferences.getInt("output_aspect", VideoExporter.ASPECT_SOURCE);
+        if (outputAspectMode < VideoExporter.ASPECT_SOURCE || outputAspectMode > VideoExporter.ASPECT_16_9) {
+            outputAspectMode = VideoExporter.ASPECT_SOURCE;
+        }
         String savedVideo = preferences.getString("video_uri", null);
         String savedBanner = preferences.getString("banner_uri", null);
         if (savedVideo != null) videoUri = Uri.parse(savedVideo);
@@ -217,8 +231,12 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        mainHandler.removeCallbacks(previewFrameTask);
+        mainHandler.removeCallbacks(previewRefreshRunnable);
+        previewFrameRequestId++;
         super.onDestroy();
         worker.shutdownNow();
+        previewWorker.shutdownNow();
         if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
         recycleTimelineFrames(timelineFrames);
         if (rawBannerPreview != null && !rawBannerPreview.isRecycled()) rawBannerPreview.recycle();
@@ -228,27 +246,14 @@ public final class MainActivity extends Activity {
     private View buildHeader() {
         LinearLayout row = horizontal();
         row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView mark = text("N", 19, BG, true);
+        TextView mark = text("N", 18, BG, true);
         mark.setGravity(Gravity.CENTER);
-        mark.setBackground(shape(ACCENT, 13, ACCENT, 1));
-        row.addView(mark, new LinearLayout.LayoutParams(dp(42), dp(42)));
-
-        LinearLayout titles = vertical();
-        titles.setPadding(dp(12), 0, 0, 0);
-        TextView name = text("NAREZKA BOT", 12, ACCENT, true);
-        name.setLetterSpacing(0.11f);
-        TextView subtitle = text(currentTab == 0 ? "АВТОМОНТАЖ ВИДЕО" : "НАСТРОЙКИ ХРОМАКЕЯ", 10, SECONDARY, true);
-        subtitle.setLetterSpacing(0.08f);
-        titles.addView(name);
-        addSpace(titles, 4);
-        titles.addView(subtitle);
-        row.addView(titles, new LinearLayout.LayoutParams(0, -2, 1f));
-
-        TextView offline = text("ОФЛАЙН  ·  12+", 9, SECONDARY, true);
-        offline.setLetterSpacing(0.03f);
-        offline.setPadding(dp(10), dp(8), dp(10), dp(8));
-        offline.setBackground(shape(PANEL, 20, OUTLINE, 1));
-        row.addView(offline);
+        mark.setBackground(shape(ACCENT, 12, ACCENT, 1));
+        row.addView(mark, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        TextView title = text("NAREZKA", 13, PRIMARY, true);
+        title.setLetterSpacing(0.08f);
+        title.setPadding(dp(10), 0, 0, 0);
+        row.addView(title);
         return row;
     }
 
@@ -256,8 +261,8 @@ public final class MainActivity extends Activity {
         LinearLayout tabs = horizontal();
         tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
         tabs.setBackground(shape(PANEL_ALT, 18, OUTLINE, 1));
-        TextView cut = tab("НАРЕЗКА", currentTab == 0);
-        TextView chroma = tab("ХРОМАКЕЙ", currentTab == 1);
+        TextView cut = tab("Редактор", currentTab == 0);
+        TextView chroma = tab("Оверлей", currentTab == 1);
         cut.setOnClickListener(v -> selectTab(0));
         chroma.setOnClickListener(v -> selectTab(1));
         tabs.addView(cut, new LinearLayout.LayoutParams(0, -1, 1f));
@@ -287,7 +292,9 @@ public final class MainActivity extends Activity {
         jobProgressBar = null;
         chromaPreviewView = null;
         chromaPreviewFrame = null;
-        selectedHighlightTimeView = null;
+        editorPreviewView = null;
+        editorTimeView = null;
+        editorSegmentView = null;
         colorValueView = null;
         similarityValueView = null;
         softnessValueView = null;
@@ -298,40 +305,22 @@ public final class MainActivity extends Activity {
         scaleSeekBar = null;
         volumeSeekBar = null;
         timelineStripView = null;
-        timelineSeekBar = null;
         timelineTimeView = null;
 
         if (currentTab == 0) renderHome(); else renderChroma();
-        // Refresh only the short tab title; the tab row remains fixed.
-        View root = (View) content.getParent();
-        if (root instanceof ScrollView) {
-            ViewParent parent = root.getParent();
-            if (parent instanceof LinearLayout) {
-                LinearLayout layout = (LinearLayout) parent;
-                if (layout.getChildCount() > 1) {
-                    View tabs = layout.getChildAt(1);
-                    if (tabs instanceof LinearLayout) {
-                        LinearLayout tabRow = (LinearLayout) tabs;
-                        if (tabRow.getChildCount() == 2) {
-                            tabRow.removeAllViews();
-                            TextView cut = tab("НАРЕЗКА", currentTab == 0);
-                            TextView chroma = tab("ХРОМАКЕЙ", currentTab == 1);
-                            cut.setOnClickListener(v -> selectTab(0));
-                            chroma.setOnClickListener(v -> selectTab(1));
-                            tabRow.addView(cut, new LinearLayout.LayoutParams(0, -1, 1f));
-                            tabRow.addView(chroma, new LinearLayout.LayoutParams(0, -1, 1f));
-                        }
-                    }
-                    View header = layout.getChildAt(0);
-                    if (header instanceof LinearLayout && ((LinearLayout) header).getChildCount() > 1) {
-                        LinearLayout headerRow = (LinearLayout) header;
-                        View titleBlock = headerRow.getChildAt(1);
-                        if (titleBlock instanceof LinearLayout && ((LinearLayout) titleBlock).getChildCount() > 1) {
-                            TextView subtitle = (TextView) ((LinearLayout) titleBlock).getChildAt(2);
-                            subtitle.setText(currentTab == 0 ? "АВТОМОНТАЖ ВИДЕО" : "НАСТРОЙКИ ХРОМАКЕЯ");
-                        }
-                    }
-                }
+        View scroll = (View) content.getParent();
+        ViewParent parent = scroll == null ? null : scroll.getParent();
+        if (parent instanceof LinearLayout) {
+            LinearLayout root = (LinearLayout) parent;
+            if (root.getChildCount() > 1 && root.getChildAt(1) instanceof LinearLayout) {
+                LinearLayout tabs = (LinearLayout) root.getChildAt(1);
+                tabs.removeAllViews();
+                TextView edit = tab("Редактор", currentTab == 0);
+                TextView overlay = tab("Оверлей", currentTab == 1);
+                edit.setOnClickListener(v -> selectTab(0));
+                overlay.setOnClickListener(v -> selectTab(1));
+                tabs.addView(edit, new LinearLayout.LayoutParams(0, -1, 1f));
+                tabs.addView(overlay, new LinearLayout.LayoutParams(0, -1, 1f));
             }
         }
         renderTimelinePanel();
@@ -344,405 +333,488 @@ public final class MainActivity extends Activity {
         timelinePanel.setVisibility(visible ? View.VISIBLE : View.GONE);
         if (!visible) return;
 
-        timelinePanel.setPadding(dp(12), dp(10), dp(12), dp(7));
-        timelinePanel.setBackground(shape(PANEL, 18, OUTLINE, 1));
-        long clipMs = clipLengthSeconds * 1000L;
-        long maxStart = Math.max(0L, videoDurationMs - clipMs);
-        if (!highlights.isEmpty() && selectedHighlight < highlights.size()) {
-            timelineStartMs = highlights.get(selectedHighlight).startMs;
-        }
-        timelineStartMs = Math.max(0L, Math.min(maxStart, timelineStartMs));
-
+        timelinePanel.setPadding(dp(10), dp(8), dp(10), dp(5));
+        timelinePanel.setBackground(shape(PANEL, 16, OUTLINE, 1));
         LinearLayout header = horizontal();
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView label = text("ТАЙМЛАЙН  ·  ПЕРЕТАЩИТЕ ВЫДЕЛЕНИЕ", 9, SECONDARY, true);
-        label.setLetterSpacing(0.05f);
+        TextView label = text("МОНТАЖ", 9, SECONDARY, true);
         header.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
-        timelineTimeView = text(formatTime(timelineStartMs) + " — " + formatTime(Math.min(videoDurationMs, timelineStartMs + clipMs)), 10, ACCENT, true);
+        timelineTimeView = text(formatTime(playheadMs) + " / " + formatTime(videoDurationMs), 10, PRIMARY, true);
         header.addView(timelineTimeView);
-        timelinePanel.addView(header, margin(0, 0, 0, 7));
+        timelinePanel.addView(header, margin(0, 0, 0, 6));
 
         timelineStripView = new TimelineStripView(this);
-        timelineStripView.setTimeline(timelineFrames, videoDurationMs, clipMs, timelineStartMs, this::updateTimelineStart);
-        timelinePanel.addView(timelineStripView, new LinearLayout.LayoutParams(-1, dp(42)));
-
-        timelineSeekBar = new SeekBar(this);
-        timelineSeekBar.setMax(1000);
-        timelineSeekBar.setProgress(maxStart <= 0 ? 0 : (int) (timelineStartMs * 1000L / maxStart));
-        timelineSeekBar.setEnabled(maxStart > 0 && !exporting && !analyzing);
-        try {
-            timelineSeekBar.getProgressDrawable().setTint(ACCENT);
-            timelineSeekBar.getThumb().setTint(ACCENT);
-        } catch (Exception ignored) { }
-        timelineSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                if (fromUser && maxStart > 0) updateTimelineStart(maxStart * progress / 1000L);
-            }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) { }
-            @Override public void onStopTrackingTouch(SeekBar seekBar) { }
-        });
-        timelinePanel.addView(timelineSeekBar, margin(-7, 0, -7, 0));
+        timelineStripView.setTimeline(timelineFrames, videoDurationMs, editSegments,
+                selectedSegmentIndex, playheadMs, new TimelineStripView.Listener() {
+                    @Override public void onPlayheadChanged(long timeMs) { updatePlayhead(timeMs, true); }
+                    @Override public void onSegmentSelected(int index) { selectEditSegment(index); }
+                    @Override public void onTrimChanged(int index, long startMs, long endMs) {
+                        applyTimelineTrim(index, startMs, endMs);
+                    }
+                });
+        timelinePanel.addView(timelineStripView, new LinearLayout.LayoutParams(-1, dp(58)));
     }
 
-    private void updateTimelineStart(long requestedStartMs) {
-        long clipMs = clipLengthSeconds * 1000L;
-        long maxStart = Math.max(0L, videoDurationMs - clipMs);
-        timelineStartMs = Math.max(0L, Math.min(maxStart, requestedStartMs));
-        if (!highlights.isEmpty() && selectedHighlight < highlights.size()) {
-            Highlight old = highlights.get(selectedHighlight);
-            highlights.set(selectedHighlight, new Highlight(timelineStartMs, timelineStartMs + clipMs, old.score));
-            if (selectedHighlightTimeView != null) {
-                selectedHighlightTimeView.setText(formatTime(timelineStartMs) + " — " + formatTime(timelineStartMs + clipMs));
+    private void stepPlayhead(int direction) {
+        if (videoDurationMs <= 0 || direction == 0) return;
+        updatePlayhead(playheadMs + direction * previewFrameStepMs, true);
+    }
+
+    private void updatePlayhead(long requestedTimeMs, boolean seekPreview) {
+        playheadMs = Math.max(0L, Math.min(videoDurationMs, requestedTimeMs));
+        if (timelineTimeView != null) timelineTimeView.setText(formatTime(playheadMs) + " / " + formatTime(videoDurationMs));
+        if (editorTimeView != null) editorTimeView.setText(formatPreciseTime(playheadMs));
+        if (timelineStripView != null) timelineStripView.setPlayheadMs(playheadMs);
+        if (seekPreview) requestPreviewFrame(playheadMs);
+    }
+
+    private void selectEditSegment(int index) {
+        if (index < 0 || index >= editSegments.size()) return;
+        selectedSegmentIndex = index;
+        EditSegment segment = editSegments.get(index);
+        if (playheadMs < segment.startMs || playheadMs > segment.endMs) {
+            playheadMs = segment.startMs;
+            updatePlayhead(playheadMs, true);
+        }
+        updateEditorSegmentLabel();
+        if (timelineStripView != null) timelineStripView.updateSegments(editSegments, selectedSegmentIndex);
+    }
+
+    private void applyTimelineTrim(int index, long startMs, long endMs) {
+        if (index < 0 || index >= editSegments.size()) return;
+        long otherDurationMs = editedDurationMs() - editSegments.get(index).durationMs();
+        long maxSegmentMs = Math.max(250L, clipLengthSeconds * 1000L - otherDurationMs);
+        long safeStart = Math.max(0L, Math.min(startMs, videoDurationMs - 250L));
+        long safeEnd = Math.max(safeStart + 250L, Math.min(videoDurationMs, endMs));
+        if (safeEnd - safeStart > maxSegmentMs) {
+            if (startMs != editSegments.get(index).startMs) safeStart = safeEnd - maxSegmentMs;
+            else safeEnd = safeStart + maxSegmentMs;
+        }
+        EditSegment segment = editSegments.get(index);
+        segment.startMs = Math.max(0L, safeStart);
+        segment.endMs = Math.min(videoDurationMs, Math.max(segment.startMs + 250L, safeEnd));
+        selectedSegmentIndex = index;
+        updateEditorSegmentLabel();
+        if (playheadMs < segment.startMs || playheadMs > segment.endMs) updatePlayhead(segment.startMs, true);
+        if (timelineStripView != null) timelineStripView.updateSegments(editSegments, selectedSegmentIndex);
+    }
+
+    private long editedDurationMs() {
+        long total = 0L;
+        for (EditSegment segment : editSegments) total += segment.durationMs();
+        return total;
+    }
+
+    private void updateEditorSegmentLabel() {
+        if (editorSegmentView == null) return;
+        if (editSegments.isEmpty() || selectedSegmentIndex < 0 || selectedSegmentIndex >= editSegments.size()) {
+            editorSegmentView.setText("Нет фрагмента");
+            return;
+        }
+        EditSegment segment = editSegments.get(selectedSegmentIndex);
+        editorSegmentView.setText("Фрагмент " + (selectedSegmentIndex + 1) + "/" + editSegments.size()
+                + " · " + formatTime(segment.startMs) + "–" + formatTime(segment.endMs)
+                + " · " + formatDuration(segment.durationMs()));
+    }
+
+    private void requestPreviewFrame(long timeMs) {
+        long lastFrameTimeMs = Math.max(0L, videoDurationMs - 1L);
+        pendingPreviewTimeMs = Math.max(0L, Math.min(lastFrameTimeMs, timeMs));
+        previewFrameRequestId++;
+        mainHandler.removeCallbacks(previewFrameTask);
+        mainHandler.postDelayed(previewFrameTask, 100L);
+    }
+
+    private void decodePreviewFrameRequest() {
+        final long requestId = previewFrameRequestId;
+        final long sourceTimeMs = pendingPreviewTimeMs;
+        final Uri sourceUri = videoUri;
+        if (sourceUri == null) return;
+        previewWorker.execute(() -> {
+            if (requestId != previewFrameRequestId) return;
+            Bitmap frame = null;
+            MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+            try {
+                retriever.setDataSource(this, sourceUri);
+                frame = retriever.getScaledFrameAtTime(sourceTimeMs * 1000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST, 640, 640);
+            } catch (Exception ignored) {
+            } finally {
+                try { retriever.release(); } catch (Exception ignored) { }
             }
-        }
-        if (timelineTimeView != null) {
-            timelineTimeView.setText(formatTime(timelineStartMs) + " — " + formatTime(Math.min(videoDurationMs, timelineStartMs + clipMs)));
-        }
-        if (timelineStripView != null) timelineStripView.setStartMs(timelineStartMs);
-        if (timelineSeekBar != null && maxStart > 0 && !timelineSeekBar.isPressed()) {
-            timelineSeekBar.setProgress((int) (timelineStartMs * 1000L / maxStart));
-        }
+            Bitmap result = frame;
+            mainHandler.post(() -> {
+                if (requestId != previewFrameRequestId || result == null || result.isRecycled()) {
+                    if (result != null && !result.isRecycled()) result.recycle();
+                    return;
+                }
+                if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
+                thumbnail = result;
+                if (editorPreviewView != null) editorPreviewView.setImageBitmap(thumbnail);
+            });
+        });
     }
 
     private void renderHome() {
-        TextView pageTitle = text("Нарезка видео", 27, PRIMARY, true);
-        content.addView(pageTitle, margin(0, 0, 0, 5));
-        TextView pageSub = text("Лучшие моменты — в готовые клипы", 13, SECONDARY, false);
-        content.addView(pageSub, margin(0, 0, 0, 18));
-
-        LinearLayout videoCard = card(PANEL, OUTLINE, 1, 22);
-        content.addView(videoCard, margin(0, 0, 0, 14));
-        addTopLabel(videoCard, "01", "ИСХОДНОЕ ВИДЕО", loadingVideo ? "ЗАГРУЗКА" : videoUri == null ? "НЕ ВЫБРАНО" : "ГОТОВО");
-        if (videoUri != null && thumbnail != null) {
-            FrameLayout previewFrame = new FrameLayout(this);
-            previewFrame.setBackground(shape(PANEL_ALT, 16, OUTLINE, 1));
-            previewFrame.setClipToOutline(true);
-            ImageView image = new ImageView(this);
-            image.setImageBitmap(thumbnail);
-            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            previewFrame.addView(image, new FrameLayout.LayoutParams(-1, -1));
-            TextView durationBadge = text(formatDuration(videoDurationMs), 11, PRIMARY, true);
-            durationBadge.setPadding(dp(10), dp(6), dp(10), dp(6));
-            durationBadge.setBackground(shape(0xCC090D13, 10, 0xCC090D13, 0));
-            FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.RIGHT);
-            badgeParams.setMargins(0, 0, dp(10), dp(10));
-            previewFrame.addView(durationBadge, badgeParams);
-            videoCard.addView(previewFrame, new LinearLayout.LayoutParams(-1, dp(176)));
-            addSpace(videoCard, 13);
-            TextView fileName = text(videoName.isEmpty() ? "Выбранное видео" : videoName, 15, PRIMARY, true);
-            videoCard.addView(fileName);
-            TextView fileInfo = text(videoDimensionsInfo() + "  ·  анализ на телефоне", 11, SECONDARY, false);
-            LinearLayout.LayoutParams infoParams = margin(0, 5, 0, 0);
-            videoCard.addView(fileInfo, infoParams);
-        } else {
-            LinearLayout empty = vertical();
-            empty.setGravity(Gravity.CENTER);
-            empty.setBackground(shape(PANEL_ALT, 16, OUTLINE, 1));
-            TextView icon = text("＋", 27, ACCENT, true);
-            icon.setGravity(Gravity.CENTER);
-            empty.addView(icon, new LinearLayout.LayoutParams(dp(48), dp(48)));
-            TextView emptyTitle = text(loadingVideo ? "Читаем видео…" : "Добавьте исходное видео", 16, PRIMARY, true);
-            emptyTitle.setGravity(Gravity.CENTER);
-            empty.addView(emptyTitle, margin(0, 5, 0, 0));
-            TextView emptySub = text("Файл останется на устройстве — загрузки в облако нет", 11, SECONDARY, false);
-            emptySub.setGravity(Gravity.CENTER);
-            emptySub.setPadding(dp(16), dp(7), dp(16), 0);
-            empty.addView(emptySub);
-            videoCard.addView(empty, new LinearLayout.LayoutParams(-1, dp(148)));
-        }
-        LinearLayout videoActions = horizontal();
-        videoCard.addView(videoActions, margin(0, 14, 0, 0));
-        TextView chooseVideo = button(videoUri == null ? "Выбрать видео" : "Заменить", true);
-        chooseVideo.setOnClickListener(v -> openVideoPicker(REQUEST_PICK_VIDEO));
-        videoActions.addView(chooseVideo, new LinearLayout.LayoutParams(0, dp(46), 1f));
-        if (videoUri != null) {
-            addSpaceHorizontal(videoActions, 9);
-            TextView removeVideo = button("Сбросить", false);
-            removeVideo.setOnClickListener(v -> clearVideo());
-            videoActions.addView(removeVideo, new LinearLayout.LayoutParams(dp(104), dp(46)));
+        if (videoUri == null) {
+            TextView title = text("Редактор", 25, PRIMARY, true);
+            content.addView(title, margin(0, 0, 0, 14));
+            TextView choose = button("＋  Выбрать видео", true);
+            choose.setOnClickListener(v -> openVideoPicker(REQUEST_PICK_VIDEO));
+            content.addView(choose, new LinearLayout.LayoutParams(-1, dp(54)));
+            if (loadingVideo) {
+                TextView loading = text("Открываем видео…", 11, SECONDARY, false);
+                content.addView(loading, margin(0, 12, 0, 0));
+            }
+            return;
         }
 
-        LinearLayout lengthCard = card(PANEL, OUTLINE, 1, 22);
-        content.addView(lengthCard, margin(0, 0, 0, 14));
-        addTopLabel(lengthCard, "02", "ДЛИНА КЛИПА", "30 ИЛИ 60 СЕК");
-        LinearLayout lengthOptions = horizontal();
-        lengthCard.addView(lengthOptions);
-        lengthOptions.addView(lengthOption(30), new LinearLayout.LayoutParams(0, dp(90), 1f));
-        addSpaceHorizontal(lengthOptions, 10);
-        lengthOptions.addView(lengthOption(60), new LinearLayout.LayoutParams(0, dp(90), 1f));
-        addSpace(lengthCard, 12);
-        LinearLayout adRow = horizontal();
-        adRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView dot = text("●", 11, ACCENT, true);
-        adRow.addView(dot);
-        addSpaceHorizontal(adRow, 8);
-        TextView adSummary = text(clipLengthSeconds == 60 ? "2 рекламные вставки · по одной на каждые 30 сек" : "1 рекламная вставка · в середине 30-секундного клипа", 11, SECONDARY, false);
-        adSummary.setLineSpacing(dp(2), 1f);
-        adRow.addView(adSummary, new LinearLayout.LayoutParams(0, -2, 1f));
-        lengthCard.addView(adRow);
+        LinearLayout sourceRow = horizontal();
+        sourceRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView file = text(videoName.isEmpty() ? "Видео" : videoName, 13, PRIMARY, true);
+        file.setSingleLine(true);
+        file.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        sourceRow.addView(file, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView replace = button("Заменить", false);
+        replace.setOnClickListener(v -> openVideoPicker(REQUEST_PICK_VIDEO));
+        sourceRow.addView(replace, new LinearLayout.LayoutParams(dp(92), dp(38)));
+        content.addView(sourceRow, margin(0, 0, 0, 9));
 
-        LinearLayout bannerCard = card(PANEL, OUTLINE, 1, 22);
-        content.addView(bannerCard, margin(0, 0, 0, 14));
-        addTopLabel(bannerCard, "03", "БАННЕР ВСТАВКИ", customBannerUri == null ? "ПО УМОЛЧАНИЮ" : "СВОЙ ФАЙЛ");
-        LinearLayout bannerRow = horizontal();
-        bannerRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView logo = text("R", 17, PRIMARY, true);
-        logo.setGravity(Gravity.CENTER);
-        logo.setBackground(shape(0xFF22252B, 14, 0xFFEC543B, 2));
-        bannerRow.addView(logo, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        LinearLayout bannerLabels = vertical();
-        bannerLabels.setPadding(dp(12), 0, 0, 0);
-        TextView bannerName = text(customBannerUri == null ? "RUSTER.gg" : "Пользовательский баннер", 15, PRIMARY, true);
-        TextView bannerMeta = text(customBannerUri == null ? "Встроенный ролик · около 5 сек" : "Ваш файл · хромакей настраивается отдельно", 11, SECONDARY, false);
-        bannerLabels.addView(bannerName);
-        addSpace(bannerLabels, 4);
-        bannerLabels.addView(bannerMeta);
-        bannerRow.addView(bannerLabels, new LinearLayout.LayoutParams(0, -2, 1f));
-        bannerCard.addView(bannerRow);
-        TextView customize = button(customBannerUri == null ? "Заменить баннер" : "Выбрать другой баннер", false);
-        customize.setOnClickListener(v -> openVideoPicker(REQUEST_PICK_BANNER));
-        bannerCard.addView(customize, margin(0, 12, 0, 0));
-        if (customBannerUri != null) {
-            TextView restoreDefault = text("Вернуть встроенный RUSTER.gg", 10, ACCENT, true);
-            restoreDefault.setGravity(Gravity.CENTER);
-            restoreDefault.setPadding(0, dp(12), 0, 0);
-            restoreDefault.setOnClickListener(v -> {
-                customBannerUri = null;
-                preferences.edit().remove("banner_uri").apply();
-                renderPage();
-                loadCurrentBannerPreview();
-            });
-            bannerCard.addView(restoreDefault);
-        }
+        FrameLayout preview = new FrameLayout(this);
+        preview.setBackground(shape(Color.BLACK, 16, OUTLINE, 1));
+        preview.setClipToOutline(true);
+        editorPreviewView = new ImageView(this);
+        editorPreviewView.setImageBitmap(thumbnail);
+        editorPreviewView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        float ratio = selectedAspectRatio();
+        int availableWidth = Math.max(dp(160), getResources().getDisplayMetrics().widthPixels - dp(40));
+        int previewHeight = Math.min(dp(360), Math.max(dp(140), Math.round(availableWidth / ratio)));
+        int previewWidth = Math.min(availableWidth, Math.round(previewHeight * ratio));
+        FrameLayout.LayoutParams imageParams = new FrameLayout.LayoutParams(previewWidth, previewHeight, Gravity.CENTER);
+        preview.addView(editorPreviewView, imageParams);
+        editorTimeView = text(formatPreciseTime(playheadMs), 10, PRIMARY, true);
+        editorTimeView.setPadding(dp(8), dp(5), dp(8), dp(5));
+        editorTimeView.setBackground(shape(0xCC080B10, 8, 0xCC080B10, 0));
+        FrameLayout.LayoutParams frameTimeParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.LEFT);
+        frameTimeParams.setMargins(dp(8), 0, 0, dp(8));
+        preview.addView(editorTimeView, frameTimeParams);
+        TextView previousFrame = toolButton("‹", () -> stepPlayhead(-1));
+        previousFrame.setContentDescription("Предыдущий кадр");
+        TextView nextFrame = toolButton("›", () -> stepPlayhead(1));
+        nextFrame.setContentDescription("Следующий кадр");
+        FrameLayout.LayoutParams previousFrameParams = new FrameLayout.LayoutParams(dp(34), dp(30), Gravity.BOTTOM | Gravity.RIGHT);
+        previousFrameParams.setMargins(0, 0, dp(48), dp(8));
+        FrameLayout.LayoutParams nextFrameParams = new FrameLayout.LayoutParams(dp(34), dp(30), Gravity.BOTTOM | Gravity.RIGHT);
+        nextFrameParams.setMargins(0, 0, dp(8), dp(8));
+        previousFrame.setAlpha(videoDurationMs > 0 ? 1f : 0.5f);
+        nextFrame.setAlpha(videoDurationMs > 0 ? 1f : 0.5f);
+        previousFrame.setEnabled(videoDurationMs > 0);
+        nextFrame.setEnabled(videoDurationMs > 0);
+        preview.addView(previousFrame, previousFrameParams);
+        preview.addView(nextFrame, nextFrameParams);
+        content.addView(preview, new LinearLayout.LayoutParams(-1, previewHeight));
 
-        LinearLayout analysisCard = card(PANEL, OUTLINE, 1, 22);
-        content.addView(analysisCard, margin(0, 0, 0, 14));
-        TextView analysisTitle = text("Автоматический поиск", 16, PRIMARY, true);
-        analysisCard.addView(analysisTitle);
-        TextView analysisHint = text("Оценим движение, смены сцен и визуальную динамику. Выберите лучший фрагмент и экспортируйте его.", 12, SECONDARY, false);
-        analysisHint.setLineSpacing(dp(3), 1f);
-        analysisCard.addView(analysisHint, margin(0, 6, 0, 14));
-        TextView analyzeButton = button(analyzing ? "Идёт анализ…" : "Найти лучшие моменты", true);
-        analyzeButton.setEnabled(videoUri != null && !analyzing && !exporting && !loadingVideo);
-        analyzeButton.setAlpha(analyzeButton.isEnabled() ? 1f : 0.48f);
-        analyzeButton.setOnClickListener(v -> beginAnalysis());
-        analysisCard.addView(analyzeButton, new LinearLayout.LayoutParams(-1, dp(50)));
+        LinearLayout aspectRow = horizontal();
+        aspectRow.setPadding(0, dp(9), 0, dp(9));
+        aspectRow.addView(aspectOption(VideoExporter.ASPECT_9_16, "9:16"), new LinearLayout.LayoutParams(0, dp(38), 1f));
+        addSpaceHorizontal(aspectRow, 6);
+        aspectRow.addView(aspectOption(VideoExporter.ASPECT_16_9, "16:9"), new LinearLayout.LayoutParams(0, dp(38), 1f));
+        addSpaceHorizontal(aspectRow, 6);
+        aspectRow.addView(aspectOption(VideoExporter.ASPECT_SOURCE, "Исходный"), new LinearLayout.LayoutParams(0, dp(38), 1f));
+        content.addView(aspectRow);
+
+        LinearLayout presetRow = horizontal();
+        presetRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView presetLabel = text("Длина", 11, SECONDARY, true);
+        presetRow.addView(presetLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+        presetRow.addView(presetLengthButton(30), new LinearLayout.LayoutParams(dp(68), dp(34)));
+        addSpaceHorizontal(presetRow, 6);
+        presetRow.addView(presetLengthButton(60), new LinearLayout.LayoutParams(dp(68), dp(34)));
+        content.addView(presetRow, margin(0, 0, 0, 7));
+
+        LinearLayout segmentInfo = horizontal();
+        segmentInfo.setGravity(Gravity.CENTER_VERTICAL);
+        editorSegmentView = text("", 11, PRIMARY, true);
+        segmentInfo.addView(editorSegmentView, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView totalDuration = text(formatDuration(editedDurationMs()), 10, ACCENT, true);
+        segmentInfo.addView(totalDuration);
+        addSpaceHorizontal(segmentInfo, 6);
+        TextView moveEarlier = toolButton("←", () -> moveSelectedSegment(-1));
+        moveEarlier.setContentDescription("Переместить фрагмент раньше");
+        segmentInfo.addView(moveEarlier, new LinearLayout.LayoutParams(dp(32), dp(30)));
+        addSpaceHorizontal(segmentInfo, 4);
+        TextView moveLater = toolButton("→", () -> moveSelectedSegment(1));
+        moveLater.setContentDescription("Переместить фрагмент позже");
+        segmentInfo.addView(moveLater, new LinearLayout.LayoutParams(dp(32), dp(30)));
+        content.addView(segmentInfo, margin(0, 2, 0, 8));
+        updateEditorSegmentLabel();
+
+        LinearLayout tools = horizontal();
+        tools.addView(toolButton("Разрезать", this::splitSelectedSegment), new LinearLayout.LayoutParams(0, dp(40), 1.2f));
+        addSpaceHorizontal(tools, 5);
+        TextView trimStart = toolButton("Начало", () -> trimSelectedToPlayhead(true));
+        trimStart.setContentDescription("Обрезать начало по указателю");
+        tools.addView(trimStart, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        addSpaceHorizontal(tools, 5);
+        TextView trimEnd = toolButton("Конец", () -> trimSelectedToPlayhead(false));
+        trimEnd.setContentDescription("Обрезать конец по указателю");
+        tools.addView(trimEnd, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        addSpaceHorizontal(tools, 5);
+        tools.addView(toolButton("Удалить", this::deleteSelectedSegment), new LinearLayout.LayoutParams(0, dp(40), 1f));
+        content.addView(tools, margin(0, 0, 0, 8));
+
+        LinearLayout actions = horizontal();
+        TextView autoPick = button(analyzing ? "Ищем…" : "Автоподбор", false);
+        autoPick.setEnabled(!analyzing && !exporting && !loadingVideo);
+        autoPick.setOnClickListener(v -> beginAnalysis());
+        actions.addView(autoPick, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        addSpaceHorizontal(actions, 7);
+        TextView chroma = button("Оверлей", false);
+        chroma.setOnClickListener(v -> selectTab(1));
+        actions.addView(chroma, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        content.addView(actions, margin(0, 0, 0, 8));
+
+        TextView exportButton = button(exporting ? "Рендер…" : "Экспорт  ·  720p  ·  30 fps", true);
+        exportButton.setEnabled(!exporting && !analyzing && !editSegments.isEmpty());
+        exportButton.setAlpha(exportButton.isEnabled() ? 1f : 0.5f);
+        exportButton.setOnClickListener(v -> requestVideoExport());
+        content.addView(exportButton, new LinearLayout.LayoutParams(-1, dp(48)));
+
         if (analyzing || exporting || !jobMessage.isEmpty()) {
-            jobStatusView = text(jobMessage.isEmpty() ? (analyzing ? "Подготовка анализа…" : "Подготовка экспорта…") : jobMessage, 11, SECONDARY, false);
-            jobStatusView.setMaxLines(2);
-            analysisCard.addView(jobStatusView, margin(0, 12, 0, 7));
+            jobStatusView = text(jobMessage.isEmpty() ? "Обработка…" : jobMessage, 10, SECONDARY, false);
+            jobStatusView.setMaxLines(1);
+            content.addView(jobStatusView, margin(0, 8, 0, 4));
             jobProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
             jobProgressBar.setMax(100);
             jobProgressBar.setProgress(jobProgress);
             jobProgressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));
             jobProgressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(OUTLINE));
-            analysisCard.addView(jobProgressBar, new LinearLayout.LayoutParams(-1, dp(4)));
+            content.addView(jobProgressBar, new LinearLayout.LayoutParams(-1, dp(3)));
         }
-
-        if (!highlights.isEmpty()) {
-            LinearLayout resultHeader = horizontal();
-            resultHeader.setGravity(Gravity.CENTER_VERTICAL);
-            TextView resultsTitle = text("Найденные фрагменты", 18, PRIMARY, true);
-            resultHeader.addView(resultsTitle, new LinearLayout.LayoutParams(0, -2, 1f));
-            TextView count = text(String.format(Locale.US, "%02d", highlights.size()), 11, BG, true);
-            count.setGravity(Gravity.CENTER);
-            count.setBackground(shape(ACCENT, 11, ACCENT, 0));
-            resultHeader.addView(count, new LinearLayout.LayoutParams(dp(34), dp(27)));
-            content.addView(resultHeader, margin(0, 5, 0, 10));
-            for (int i = 0; i < highlights.size(); i++) content.addView(highlightCard(i), margin(0, 0, 0, 9));
-            TextView exportButton = button(exporting ? "Экспортируем клип…" : "Экспортировать выбранный клип", true);
-            exportButton.setEnabled(!exporting && !analyzing);
-            exportButton.setAlpha(exportButton.isEnabled() ? 1f : 0.48f);
-            exportButton.setOnClickListener(v -> requestVideoExport());
-            content.addView(exportButton, margin(0, 5, 0, 9));
-            TextView exportAllButton = button("Экспортировать все " + highlights.size() + " в папку", false);
-            exportAllButton.setEnabled(!exporting && !analyzing);
-            exportAllButton.setAlpha(exportAllButton.isEnabled() ? 1f : 0.48f);
-            exportAllButton.setOnClickListener(v -> requestBatchExport());
-            content.addView(exportAllButton, margin(0, 0, 0, 10));
-        }
-
-        LinearLayout footer = horizontal();
-        footer.setGravity(Gravity.CENTER_VERTICAL);
-        TextView shield = text("●", 10, ACCENT, true);
-        footer.addView(shield);
-        addSpaceHorizontal(footer, 8);
-        TextView footerText = text("Обработка локально · без сервера и аккаунта", 10, SECONDARY, false);
-        footer.addView(footerText);
-        content.addView(footer, margin(2, 6, 0, 16));
     }
 
-    private View lengthOption(int seconds) {
-        boolean selected = clipLengthSeconds == seconds;
-        LinearLayout option = vertical();
-        option.setGravity(Gravity.CENTER_VERTICAL);
-        option.setPadding(dp(14), dp(11), dp(14), dp(10));
-        option.setBackground(shape(selected ? 0xFF202B23 : PANEL_ALT, 16, selected ? ACCENT : OUTLINE, selected ? 2 : 1));
-        TextView duration = text(seconds + " сек", 20, selected ? ACCENT : PRIMARY, true);
-        option.addView(duration);
-        TextView ads = text(seconds == 60 ? "2 баннера" : "1 баннер", 10, SECONDARY, false);
-        option.addView(ads, margin(0, 4, 0, 0));
+    private TextView aspectOption(int aspectMode, String label) {
+        boolean active = outputAspectMode == aspectMode;
+        TextView option = text(label, 11, active ? BG : SECONDARY, true);
+        option.setGravity(Gravity.CENTER);
+        option.setBackground(shape(active ? ACCENT : PANEL_ALT, 12, active ? ACCENT : OUTLINE, 1));
         option.setOnClickListener(v -> {
-            if (analyzing || exporting) return;
-            clipLengthSeconds = seconds;
-            preferences.edit().putInt("clip_length", seconds).apply();
-            highlights.clear();
-            selectedHighlight = 0;
+            outputAspectMode = aspectMode;
+            preferences.edit().putInt("output_aspect", aspectMode).apply();
             renderPage();
         });
         return option;
     }
 
-    private View highlightCard(int index) {
-        Highlight highlight = highlights.get(index);
-        boolean selected = selectedHighlight == index;
-        LinearLayout row = horizontal();
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(15), dp(13), dp(14), dp(13));
-        row.setBackground(shape(selected ? 0xFF1B261F : PANEL, 18, selected ? ACCENT : OUTLINE, selected ? 2 : 1));
-        TextView number = text(String.format(Locale.US, "%02d", index + 1), 12, selected ? BG : ACCENT, true);
-        number.setGravity(Gravity.CENTER);
-        number.setBackground(shape(selected ? ACCENT : PANEL_ALT, 12, selected ? ACCENT : OUTLINE, 1));
-        row.addView(number, new LinearLayout.LayoutParams(dp(38), dp(38)));
-        LinearLayout details = vertical();
-        details.setPadding(dp(12), 0, dp(8), 0);
-        TextView range = text(formatTime(highlight.startMs) + " — " + formatTime(highlight.endMs), 14, PRIMARY, true);
-        details.addView(range);
-        if (selected) selectedHighlightTimeView = range;
-        details.addView(text("Лучший визуальный фрагмент", 10, SECONDARY, false), margin(0, 4, 0, 0));
-        row.addView(details, new LinearLayout.LayoutParams(0, -2, 1f));
-        LinearLayout scoreBox = vertical();
-        scoreBox.setGravity(Gravity.CENTER);
-        scoreBox.addView(text(highlight.score + "", 16, selected ? ACCENT : PRIMARY, true));
-        scoreBox.addView(text("БАЛЛ", 8, SECONDARY, true));
-        row.addView(scoreBox, new LinearLayout.LayoutParams(dp(48), -2));
-        row.setOnClickListener(v -> {
-            selectedHighlight = index;
-            renderPage();
-        });
-        return row;
+    private TextView presetLengthButton(int seconds) {
+        boolean active = clipLengthSeconds == seconds;
+        TextView option = text(seconds + "с", 11, active ? BG : PRIMARY, true);
+        option.setGravity(Gravity.CENTER);
+        option.setBackground(shape(active ? ACCENT : PANEL_ALT, 11, active ? ACCENT : OUTLINE, 1));
+        option.setOnClickListener(v -> setPresetLength(seconds));
+        return option;
+    }
+
+    private TextView toolButton(String label, Runnable action) {
+        TextView button = text(label, 11, PRIMARY, true);
+        button.setGravity(Gravity.CENTER);
+        button.setBackground(shape(PANEL, 11, OUTLINE, 1));
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
+    private float selectedAspectRatio() {
+        if (outputAspectMode == VideoExporter.ASPECT_9_16) return 9f / 16f;
+        if (outputAspectMode == VideoExporter.ASPECT_16_9) return 16f / 9f;
+        if (videoDisplayWidth > 0 && videoDisplayHeight > 0) return videoDisplayWidth / (float) videoDisplayHeight;
+        return 16f / 9f;
+    }
+
+    private void setPresetLength(int seconds) {
+        if (exporting || analyzing || videoDurationMs <= 0) return;
+        if (editSegments.size() > 1) {
+            toast("Сначала завершите монтаж разрезанных фрагментов.");
+            return;
+        }
+        clipLengthSeconds = seconds;
+        preferences.edit().putInt("clip_length", seconds).apply();
+        long requested = seconds * 1000L;
+        long segmentStart = editSegments.isEmpty() ? Math.max(0L, playheadMs - requested / 2L) : editSegments.get(0).startMs;
+        segmentStart = Math.max(0L, Math.min(Math.max(0L, videoDurationMs - requested), segmentStart));
+        long segmentEnd = Math.min(videoDurationMs, segmentStart + requested);
+        editSegments.clear();
+        editSegments.add(new EditSegment(segmentStart, segmentEnd));
+        selectedSegmentIndex = 0;
+        updatePlayhead(segmentStart, true);
+        renderPage();
+    }
+
+    private void trimSelectedToPlayhead(boolean trimStart) {
+        if (exporting || analyzing || selectedSegmentIndex < 0 || selectedSegmentIndex >= editSegments.size()) return;
+        EditSegment segment = editSegments.get(selectedSegmentIndex);
+        if (trimStart) {
+            if (playheadMs <= segment.startMs + 250L || playheadMs >= segment.endMs - 250L) {
+                toast("Поставьте указатель внутри фрагмента.");
+                return;
+            }
+            applyTimelineTrim(selectedSegmentIndex, playheadMs, segment.endMs);
+        } else {
+            if (playheadMs <= segment.startMs + 250L || playheadMs >= segment.endMs - 250L) {
+                toast("Поставьте указатель внутри фрагмента.");
+                return;
+            }
+            applyTimelineTrim(selectedSegmentIndex, segment.startMs, playheadMs);
+        }
+        renderPage();
+    }
+
+    private void splitSelectedSegment() {
+        if (exporting || analyzing || selectedSegmentIndex < 0 || selectedSegmentIndex >= editSegments.size()) return;
+        EditSegment segment = editSegments.get(selectedSegmentIndex);
+        if (playheadMs <= segment.startMs + 250L || playheadMs >= segment.endMs - 250L) {
+            toast("Поставьте красный указатель внутри фрагмента.");
+            return;
+        }
+        EditSegment left = new EditSegment(segment.startMs, playheadMs);
+        EditSegment right = new EditSegment(playheadMs, segment.endMs);
+        editSegments.set(selectedSegmentIndex, left);
+        editSegments.add(selectedSegmentIndex + 1, right);
+        selectedSegmentIndex++;
+        updateEditorSegmentLabel();
+        if (timelineStripView != null) timelineStripView.updateSegments(editSegments, selectedSegmentIndex);
+        renderPage();
+    }
+
+    private void deleteSelectedSegment() {
+        if (exporting || analyzing) return;
+        if (editSegments.size() <= 1) {
+            toast("Нельзя удалить последний фрагмент.");
+            return;
+        }
+        editSegments.remove(selectedSegmentIndex);
+        selectedSegmentIndex = Math.max(0, Math.min(selectedSegmentIndex, editSegments.size() - 1));
+        EditSegment selected = editSegments.get(selectedSegmentIndex);
+        updatePlayhead(selected.startMs, true);
+        updateEditorSegmentLabel();
+        if (timelineStripView != null) timelineStripView.updateSegments(editSegments, selectedSegmentIndex);
+        renderPage();
+    }
+
+    private void moveSelectedSegment(int direction) {
+        int target = selectedSegmentIndex + direction;
+        if (exporting || analyzing || target < 0 || target >= editSegments.size()) return;
+        EditSegment selected = editSegments.remove(selectedSegmentIndex);
+        editSegments.add(target, selected);
+        selectedSegmentIndex = target;
+        updateEditorSegmentLabel();
+        if (timelineStripView != null) timelineStripView.updateSegments(editSegments, selectedSegmentIndex);
+        renderPage();
+    }
+
+    private void showAutoPick(List<Highlight> suggestions) {
+        if (suggestions == null || suggestions.isEmpty()) return;
+        String[] labels = new String[suggestions.size()];
+        for (int i = 0; i < suggestions.size(); i++) {
+            Highlight highlight = suggestions.get(i);
+            labels[i] = formatTime(highlight.startMs) + "–" + formatTime(highlight.endMs) + " · " + highlight.score + "%";
+        }
+        new AlertDialog.Builder(this).setTitle("Выбрать фрагмент")
+                .setItems(labels, (dialog, which) -> {
+                    Highlight chosen = suggestions.get(which);
+                    editSegments.clear();
+                    editSegments.add(new EditSegment(chosen.startMs, chosen.endMs));
+                    selectedSegmentIndex = 0;
+                    clipLengthSeconds = chosen.endMs - chosen.startMs > 30_000L ? 60 : 30;
+                    preferences.edit().putInt("clip_length", clipLengthSeconds).apply();
+                    playheadMs = chosen.startMs;
+                    renderPage();
+                    requestPreviewFrame(playheadMs);
+                })
+                .setPositiveButton("Все в папку", (dialog, which) -> requestBatchExport())
+                .setNegativeButton("Отмена", null).show();
     }
 
     private void renderChroma() {
-        TextView pageTitle = text("Хромакей", 27, PRIMARY, true);
-        content.addView(pageTitle, margin(0, 0, 0, 5));
-        TextView pageSub = text("Вырезайте синий фон баннера перед наложением", 13, SECONDARY, false);
-        content.addView(pageSub, margin(0, 0, 0, 18));
-
-        LinearLayout previewCard = card(PANEL, OUTLINE, 1, 22);
-        content.addView(previewCard, margin(0, 0, 0, 14));
-        addTopLabel(previewCard, "ПРЕДПРОСМОТР", "RUSTER.gg", "LIVE KEY");
+        LinearLayout previewCard = card(PANEL, OUTLINE, 1, 18);
+        content.addView(previewCard, margin(0, 0, 0, 10));
         FrameLayout previewFrame = new FrameLayout(this);
         chromaPreviewFrame = previewFrame;
-        GradientDrawable previewBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xFF1C2732, 0xFF0C121A, 0xFF19232D});
-        previewBg.setCornerRadius(dp(17));
-        previewBg.setStroke(dp(1), OUTLINE);
-        previewFrame.setBackground(previewBg);
+        previewFrame.setBackground(shape(PANEL_ALT, 14, OUTLINE, 1));
         previewFrame.setClipToOutline(true);
         if (thumbnail != null && !thumbnail.isRecycled()) {
             ImageView videoBackground = new ImageView(this);
             videoBackground.setImageBitmap(thumbnail);
             videoBackground.setScaleType(ImageView.ScaleType.CENTER_CROP);
             previewFrame.addView(videoBackground, new FrameLayout.LayoutParams(-1, -1));
-        } else {
-            TextView emptyPreview = text("Выберите видео для предпросмотра", 11, SECONDARY, true);
-            emptyPreview.setGravity(Gravity.CENTER);
-            previewFrame.addView(emptyPreview, new FrameLayout.LayoutParams(-1, -1));
         }
         chromaPreviewView = new ImageView(this);
         chromaPreviewView.setScaleType(ImageView.ScaleType.FIT_XY);
-        FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(dp(170), dp(300), Gravity.CENTER);
+        chromaPreviewView.setClickable(true);
+        FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(dp(150), dp(265), Gravity.CENTER);
         previewFrame.addView(chromaPreviewView, overlayParams);
         chromaPreviewView.setOnTouchListener((view, event) -> moveBannerInPreview(view, event));
-        TextView previewTag = text("ХРОМАКЕЙ · DRAG", 9, ACCENT, true);
-        previewTag.setLetterSpacing(0.06f);
-        previewTag.setPadding(dp(9), dp(6), dp(9), dp(6));
-        previewTag.setBackground(shape(0xCC0A1017, 10, 0xCC0A1017, 0));
-        FrameLayout.LayoutParams tagParams = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.RIGHT);
-        tagParams.setMargins(0, 0, dp(10), dp(10));
-        previewFrame.addView(previewTag, tagParams);
-        previewCard.addView(previewFrame, new LinearLayout.LayoutParams(-1, dp(250)));
+        int availablePreviewWidth = Math.max(dp(150), getResources().getDisplayMetrics().widthPixels - dp(72));
+        float previewAspect = selectedAspectRatio();
+        int previewHeight = Math.min(dp(300), Math.max(dp(140), Math.round(availablePreviewWidth / previewAspect)));
+        int previewWidth = Math.min(availablePreviewWidth, Math.round(previewHeight * previewAspect));
+        LinearLayout.LayoutParams previewFrameParams = new LinearLayout.LayoutParams(previewWidth, previewHeight);
+        previewFrameParams.gravity = Gravity.CENTER_HORIZONTAL;
+        previewCard.addView(previewFrame, previewFrameParams);
         LinearLayout previewActions = horizontal();
         previewActions.setGravity(Gravity.CENTER_VERTICAL);
-        TextView dragHint = text("Зажмите баннер и переместите его", 10, SECONDARY, false);
+        TextView dragHint = text("Перетащите баннер", 10, SECONDARY, false);
         previewActions.addView(dragHint, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView centerBanner = button("В центр", false);
+        TextView pickBanner = button(customBannerUri == null ? "Баннер" : "Заменить", false);
+        pickBanner.setOnClickListener(v -> openVideoPicker(REQUEST_PICK_BANNER));
+        previewActions.addView(pickBanner, new LinearLayout.LayoutParams(dp(82), dp(34)));
+        addSpaceHorizontal(previewActions, 5);
+        TextView centerBanner = button("Центр", false);
         centerBanner.setOnClickListener(v -> {
             chromaSettings.overlayX = 0.5f;
             chromaSettings.overlayY = 0.5f;
             chromaSettings.save(preferences);
             updatePreviewOverlayPosition();
         });
-        previewActions.addView(centerBanner, new LinearLayout.LayoutParams(dp(94), dp(38)));
-        previewCard.addView(previewActions, margin(0, 9, 0, 0));
-        refreshChromaPreview();
+        previewActions.addView(centerBanner, new LinearLayout.LayoutParams(dp(74), dp(34)));
+        previewCard.addView(previewActions, margin(0, 7, 0, 0));
 
-        LinearLayout colorCard = card(PANEL, OUTLINE, 1, 22);
-        content.addView(colorCard, margin(0, 0, 0, 14));
-        addTopLabel(colorCard, "01", "ЦВЕТ ДЛЯ УДАЛЕНИЯ", "СИНИЙ ФОН");
         LinearLayout colorRow = horizontal();
         colorRow.setGravity(Gravity.CENTER_VERTICAL);
         View swatch = new View(this);
-        swatch.setBackground(shape(chromaSettings.keyColor, 10, 0xFF536170, 1));
-        colorRow.addView(swatch, new LinearLayout.LayoutParams(dp(42), dp(42)));
-        colorValueView = text(chromaSettings.colorHex(), 14, PRIMARY, true);
-        colorValueView.setPadding(dp(12), 0, 0, 0);
+        swatch.setBackground(shape(chromaSettings.keyColor, 9, OUTLINE, 1));
+        colorRow.addView(swatch, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        colorValueView = text(chromaSettings.colorHex(), 12, PRIMARY, true);
+        colorValueView.setPadding(dp(9), 0, 0, 0);
         colorRow.addView(colorValueView, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView editColor = button("Изменить", false);
+        TextView editColor = button("Цвет", false);
         editColor.setOnClickListener(v -> showColorDialog());
-        colorRow.addView(editColor, new LinearLayout.LayoutParams(dp(118), dp(42)));
-        colorCard.addView(colorRow);
-        TextView colorNote = text("Цвет по умолчанию взят из видео RUSTER.gg: #00B0FE", 10, SECONDARY, false);
-        colorCard.addView(colorNote, margin(0, 9, 0, 0));
+        colorRow.addView(editColor, new LinearLayout.LayoutParams(dp(72), dp(34)));
+        content.addView(colorRow, margin(2, 0, 2, 8));
 
-        LinearLayout controls = card(PANEL, OUTLINE, 1, 22);
-        content.addView(controls, margin(0, 0, 0, 14));
-        addTopLabel(controls, "02", "ТОЧНОСТЬ МАСКИ", "КРАЯ И ПОЛУТОНА");
-        addSlider(controls, "Порог удаления", similarityProgress(), 0, 100, 34,
-                " similarity", 0);
-        addSpace(controls, 14);
-        addSlider(controls, "Мягкость края", softnessProgress(), 0, 100, 32,
-                " softness", 1);
-        addSpace(controls, 14);
-        addSlider(controls, "Размер баннера", scaleProgress(), 0, 100, 67,
-                " scale", 2);
-        addSpace(controls, 14);
-        addSlider(controls, "Громкость выбранного баннера", volumeProgress(), 0, 300, 100,
-                " volume", 3);
-        TextView help = text("Перетащите баннер в окне предпросмотра. Громкость 0× отключает рекламу, до 3× усиливает её звук. Исходный звук видео сохраняется.", 11, SECONDARY, false);
-        help.setLineSpacing(dp(3), 1f);
-        controls.addView(help, margin(0, 14, 0, 0));
-
-        LinearLayout schedule = card(PANEL, OUTLINE, 1, 22);
-        content.addView(schedule, margin(0, 0, 0, 14));
-        addTopLabel(schedule, "03", "РАСПИСАНИЕ ВСТАВОК", "АВТОМАТИЧЕСКИ");
-        TextView scheduleText = text(clipLengthSeconds == 60
-                ? "60 секунд → 2 баннера: в середине каждого 30-секундного блока (примерно 00:15 и 00:45)."
-                : "30 секунд → 1 баннер в середине клипа (примерно 00:15).", 12, PRIMARY, false);
-        scheduleText.setLineSpacing(dp(4), 1f);
-        schedule.addView(scheduleText);
-        TextView scheduleHint = text("Встроенный ролик RUSTER.gg около 5 секунд. Его звук микшируется с оригиналом; для 60 секунд вставляются два ролика.", 10, SECONDARY, false);
-        scheduleHint.setLineSpacing(dp(3), 1f);
-        schedule.addView(scheduleHint, margin(0, 8, 0, 0));
+        LinearLayout controls = card(PANEL, OUTLINE, 1, 18);
+        content.addView(controls, margin(0, 0, 0, 10));
+        addSlider(controls, "Удаление фона", similarityProgress(), 0, 100, 0);
+        addSpace(controls, 8);
+        addSlider(controls, "Мягкость", softnessProgress(), 0, 100, 1);
+        addSpace(controls, 8);
+        addSlider(controls, "Размер", scaleProgress(), 0, 100, 2);
+        addSpace(controls, 8);
+        addSlider(controls, "Громкость", volumeProgress(), 0, 300, 3);
 
         LinearLayout actions = horizontal();
-        content.addView(actions, margin(0, 0, 0, 14));
-        TextView exportSettings = button("Экспортировать JSON", true);
+        TextView exportSettings = button("Сохранить профиль", false);
         exportSettings.setOnClickListener(v -> requestChromaExport());
-        actions.addView(exportSettings, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        addSpaceHorizontal(actions, 9);
+        actions.addView(exportSettings, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        addSpaceHorizontal(actions, 7);
         TextView reset = button("Сброс", false);
         reset.setOnClickListener(v -> resetChromaSettings());
-        actions.addView(reset, new LinearLayout.LayoutParams(dp(92), dp(48)));
-
-        TextView note = text("JSON-профиль можно сохранить отдельно и перенести на другой телефон. Эти же значения применяются к видео при экспорте.", 10, SECONDARY, false);
-        note.setLineSpacing(dp(3), 1f);
-        content.addView(note, margin(2, 0, 0, 18));
+        actions.addView(reset, new LinearLayout.LayoutParams(dp(76), dp(42)));
+        content.addView(actions, margin(0, 0, 0, 12));
+        refreshChromaPreview();
     }
 
     private void addSlider(LinearLayout parent, String title, int progress, int min, int max,
-                           int initial, String kind, int controlIndex) {
+                           int controlIndex) {
         LinearLayout head = horizontal();
         head.setGravity(Gravity.CENTER_VERTICAL);
         TextView titleView = text(title, 13, PRIMARY, true);
@@ -875,16 +947,20 @@ public final class MainActivity extends Activity {
         android.view.ViewGroup.LayoutParams rawParams = chromaPreviewView.getLayoutParams();
         if (!(rawParams instanceof FrameLayout.LayoutParams)) return;
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) rawParams;
-        float scale = chromaSettings.overlayScale / ChromakeySettings.DEFAULT_OVERLAY_SCALE;
-        params.width = dp(Math.max(90, Math.round(170 * scale)));
-        params.height = dp(Math.max(160, Math.round(300 * scale)));
-        params.gravity = Gravity.TOP | Gravity.LEFT;
         int frameWidth = chromaPreviewFrame.getWidth();
         int frameHeight = chromaPreviewFrame.getHeight();
         if (frameWidth <= 0 || frameHeight <= 0) {
             chromaPreviewFrame.post(this::updatePreviewOverlayPosition);
             return;
         }
+        float panelWidth = Math.min(frameWidth, frameHeight * 1.40f)
+                * ChromakeySettings.clamp(chromaSettings.overlayScale, 0.45f, 1f);
+        float bannerAspect = rawBannerPreview != null && !rawBannerPreview.isRecycled()
+                ? rawBannerPreview.getWidth() / (float) Math.max(1, rawBannerPreview.getHeight())
+                : 0.5625f;
+        params.width = Math.max(1, Math.round(panelWidth / 0.88f));
+        params.height = Math.max(1, Math.round(params.width / Math.max(0.1f, bannerAspect)));
+        params.gravity = Gravity.TOP | Gravity.LEFT;
         params.leftMargin = Math.round(chromaSettings.overlayX * frameWidth - params.width / 2f);
         params.topMargin = Math.round(chromaSettings.overlayY * frameHeight - params.height / 2f);
         chromaPreviewView.setLayoutParams(params);
@@ -944,22 +1020,6 @@ public final class MainActivity extends Activity {
         return t * t * (3f - 2f * t);
     }
 
-    private void addTopLabel(LinearLayout parent, String number, String title, String trailing) {
-        LinearLayout row = horizontal();
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView first = text(number, 10, ACCENT, true);
-        first.setLetterSpacing(0.04f);
-        row.addView(first);
-        addSpaceHorizontal(row, 8);
-        TextView label = text(title, 10, SECONDARY, true);
-        label.setLetterSpacing(0.08f);
-        row.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
-        TextView right = text(trailing, 8, SECONDARY, true);
-        right.setLetterSpacing(0.08f);
-        row.addView(right);
-        parent.addView(row, margin(0, 0, 0, 13));
-    }
-
     private void beginAnalysis() {
         if (videoUri == null || analyzing || exporting) return;
         if (videoDurationMs > 0 && videoDurationMs < clipLengthSeconds * 1000L) {
@@ -987,11 +1047,11 @@ public final class MainActivity extends Activity {
                     }
                     analyzing = false;
                     jobProgress = 100;
-                    jobMessage = "Найдено фрагментов: " + result.highlights.size();
+                    jobMessage = "Найдено: " + result.highlights.size();
                     highlights = result.highlights;
-                    selectedHighlight = 0;
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     renderPage();
+                    showAutoPick(new ArrayList<>(result.highlights));
                 });
             } catch (Exception exception) {
                 mainHandler.post(() -> {
@@ -1012,15 +1072,16 @@ public final class MainActivity extends Activity {
     }
 
     private void requestVideoExport() {
-        if (highlights.isEmpty() || exporting || selectedHighlight >= highlights.size()) return;
-        pendingExportHighlight = highlights.get(selectedHighlight);
-        pendingExportLength = clipLengthSeconds;
+        if (videoUri == null || editSegments.isEmpty() || exporting || analyzing) return;
+        pendingExportSegments = new ArrayList<>();
+        for (EditSegment segment : editSegments) pendingExportSegments.add(segment.copy());
+        pendingExportAspect = outputAspectMode;
         pendingExportSettings = copySettings(chromaSettings);
-        String name = String.format(Locale.US, "narezka_%ds_%02d.mp4", pendingExportLength, selectedHighlight + 1);
+        int seconds = Math.max(1, (int) Math.ceil(editedDurationMs() / 1000.0));
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("video/mp4");
-        intent.putExtra(Intent.EXTRA_TITLE, name);
+        intent.putExtra(Intent.EXTRA_TITLE, String.format(Locale.US, "montage_%ds.mp4", seconds));
         try { startActivityForResult(intent, REQUEST_EXPORT_VIDEO); }
         catch (Exception exception) { toast("Не удалось открыть выбор места сохранения."); }
     }
@@ -1028,6 +1089,7 @@ public final class MainActivity extends Activity {
     private void requestBatchExport() {
         if (highlights.isEmpty() || exporting || analyzing) return;
         pendingExportLength = clipLengthSeconds;
+        pendingExportAspect = outputAspectMode;
         pendingExportSettings = copySettings(chromaSettings);
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -1043,19 +1105,20 @@ public final class MainActivity extends Activity {
         int length = pendingExportLength;
         ChromakeySettings settings = pendingExportSettings == null ? copySettings(chromaSettings) : pendingExportSettings;
         List<Highlight> batch = new ArrayList<>(highlights);
-        startRenderService(VideoRenderService.batchIntent(this, source, banner, treeUri, batch, length, settings),
+        startRenderService(VideoRenderService.batchIntent(this, source, banner, treeUri, batch, length, pendingExportAspect, settings),
                 "Пакетный экспорт запускается…");
     }
 
     private void beginExport(Uri outputUri) {
-        if (videoUri == null || pendingExportHighlight == null || exporting || analyzing) return;
+        if (videoUri == null || pendingExportSegments.isEmpty() || exporting || analyzing) return;
         Uri source = videoUri;
         Uri banner = customBannerUri;
-        Highlight highlight = pendingExportHighlight;
-        int length = pendingExportLength;
+        List<EditSegment> segments = new ArrayList<>();
+        for (EditSegment segment : pendingExportSegments) segments.add(segment.copy());
+        int aspect = pendingExportAspect;
         ChromakeySettings settings = pendingExportSettings == null ? copySettings(chromaSettings) : pendingExportSettings;
-        startRenderService(VideoRenderService.singleIntent(this, source, banner, outputUri, highlight, length, settings),
-                "Экспорт запускается…");
+        startRenderService(VideoRenderService.singleIntent(this, source, banner, outputUri,
+                segments, aspect, settings), "Экспорт запускается…");
     }
 
     private void startRenderService(Intent renderIntent, String initialMessage) {
@@ -1134,13 +1197,16 @@ public final class MainActivity extends Activity {
                 videoUri = uri;
                 preferences.edit().putString("video_uri", uri.toString()).apply();
                 highlights.clear();
-                selectedHighlight = 0;
                 loadingVideo = true;
                 videoDurationMs = 0;
-                videoDimensions = "";
                 videoDisplayWidth = 0;
                 videoDisplayHeight = 0;
-                timelineStartMs = 0;
+                editSegments.clear();
+                selectedSegmentIndex = 0;
+                playheadMs = 0;
+                previewFrameStepMs = PREVIEW_FRAME_STEP_MS;
+                previewFrameRequestId++;
+                mainHandler.removeCallbacks(previewFrameTask);
                 if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
                 thumbnail = null;
                 recycleTimelineFrames(timelineFrames);
@@ -1153,7 +1219,7 @@ public final class MainActivity extends Activity {
                 preferences.edit().putString("banner_uri", uri.toString()).apply();
                 renderPage();
                 loadCurrentBannerPreview();
-                toast("Баннер выбран. Параметры хромакея можно настроить во вкладке «Хромакей».");
+                toast("Баннер выбран. Настройки доступны во вкладке «Оверлей».");
             }
         } else if (requestCode == REQUEST_EXPORT_VIDEO) {
             try {
@@ -1172,25 +1238,6 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void clearVideo() {
-        if (analyzing || exporting) return;
-        videoUri = null;
-        videoDurationMs = 0;
-        videoName = "";
-        videoDimensions = "";
-        videoDisplayWidth = 0;
-        videoDisplayHeight = 0;
-        timelineStartMs = 0;
-        loadingVideo = false;
-        highlights.clear();
-        preferences.edit().remove("video_uri").apply();
-        if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
-        thumbnail = null;
-        recycleTimelineFrames(timelineFrames);
-        timelineFrames = new Bitmap[0];
-        renderPage();
-    }
-
     private void loadVideoInfo(Uri uri, boolean showToast) {
         loadingVideo = true;
         worker.execute(() -> {
@@ -1198,13 +1245,18 @@ public final class MainActivity extends Activity {
             Bitmap frame = null;
             List<Bitmap> strip = new ArrayList<>();
             long duration = 0;
+            long frameStepMs = PREVIEW_FRAME_STEP_MS;
             int displayWidth = 0;
             int displayHeight = 0;
-            String dimensions = "";
             String error = null;
             try {
                 retriever.setDataSource(this, uri);
                 duration = parseLong(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION), 0);
+                float captureFrameRate = parseFloat(
+                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE), 0f);
+                if (captureFrameRate >= 1f && captureFrameRate <= 240f) {
+                    frameStepMs = Math.max(1L, Math.round(1000f / captureFrameRate));
+                }
                 int width = (int) parseLong(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH), 0);
                 int height = (int) parseLong(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT), 0);
                 int rotation = (int) parseLong(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION), 0);
@@ -1213,11 +1265,10 @@ public final class MainActivity extends Activity {
                 }
                 displayWidth = width;
                 displayHeight = height;
-                dimensions = width > 0 && height > 0 ? width + " × " + height : "Видеофайл";
                 float aspect = width > 0 && height > 0 ? width / (float) height : 16f / 9f;
                 int thumbWidth = aspect >= 1f ? 640 : Math.max(1, Math.round(640 * aspect));
                 int thumbHeight = aspect >= 1f ? Math.max(1, Math.round(640 / aspect)) : 640;
-                long previewTimeUs = Math.min(1_000_000L, Math.max(0L, duration * 500L));
+                long previewTimeUs = 0L;
                 frame = retriever.getScaledFrameAtTime(previewTimeUs,
                         MediaMetadataRetriever.OPTION_CLOSEST, thumbWidth, thumbHeight);
                 if (frame == null) frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST);
@@ -1239,9 +1290,9 @@ public final class MainActivity extends Activity {
             Bitmap resultFrame = frame;
             Bitmap[] resultStrip = strip.toArray(new Bitmap[0]);
             long resultDuration = duration;
+            long resultFrameStepMs = frameStepMs;
             int resultWidth = displayWidth;
             int resultHeight = displayHeight;
-            String resultDimensions = dimensions;
             String resultError = error;
             mainHandler.post(() -> {
                 if (videoUri == null || !videoUri.equals(uri)) {
@@ -1258,10 +1309,13 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 videoDurationMs = resultDuration;
-                videoDimensions = resultDimensions;
+                previewFrameStepMs = resultFrameStepMs;
                 videoDisplayWidth = resultWidth;
                 videoDisplayHeight = resultHeight;
-                timelineStartMs = 0;
+                playheadMs = 0L;
+                editSegments.clear();
+                editSegments.add(new EditSegment(0L, Math.min(resultDuration, clipLengthSeconds * 1000L)));
+                selectedSegmentIndex = 0;
                 if (thumbnail != null && !thumbnail.isRecycled()) thumbnail.recycle();
                 thumbnail = resultFrame;
                 recycleTimelineFrames(timelineFrames);
@@ -1269,16 +1323,10 @@ public final class MainActivity extends Activity {
                 if (videoName.isEmpty()) videoName = displayName(uri);
                 renderPage();
                 if (showToast && resultDuration < clipLengthSeconds * 1000L) {
-                    toast("Видео короче выбранных " + clipLengthSeconds + " секунд. Можно выбрать 30 секунд.");
+                    toast("Короткое видео: выбран весь ролик.");
                 }
             });
         });
-    }
-
-    private String videoDimensions = "";
-
-    private String videoDimensionsInfo() {
-        return videoDimensions.isEmpty() ? formatDuration(videoDurationMs) : videoDimensions;
     }
 
     private void startBundledBannerLoad() {
@@ -1392,8 +1440,18 @@ public final class MainActivity extends Activity {
         return String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60);
     }
 
+    private String formatPreciseTime(long millis) {
+        long safeMillis = Math.max(0L, millis);
+        return formatTime(safeMillis) + String.format(Locale.US, ".%03d", safeMillis % 1000L);
+    }
+
     private static long parseLong(String value, long fallback) {
         try { return value == null ? fallback : Long.parseLong(value); }
+        catch (NumberFormatException ignored) { return fallback; }
+    }
+
+    private static float parseFloat(String value, float fallback) {
+        try { return value == null ? fallback : Float.parseFloat(value); }
         catch (NumberFormatException ignored) { return fallback; }
     }
 

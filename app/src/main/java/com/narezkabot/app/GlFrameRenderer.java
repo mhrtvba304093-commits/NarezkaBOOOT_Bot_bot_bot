@@ -51,6 +51,23 @@ final class GlFrameRenderer {
     private final int program;
     private final int sourceTexture;
     private final int bannerTexture;
+    private final int textureUniform;
+    private final int keyColorUniform;
+    private final int similarityUniform;
+    private final int softnessUniform;
+    private final int useKeyUniform;
+    private final int positionAttribute;
+    private final int texCoordAttribute;
+    private final FloatBuffer positionBuffer = directFloatBuffer(8);
+    private final FloatBuffer texCoordBuffer = directFloatBuffer(8);
+    private final float[] sourceVertices = {-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f};
+    private final float[] defaultTexCoords = {0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f};
+    private final float[] sourceTexCoords = new float[8];
+    private final float[] bannerVertices = new float[8];
+    private int sourceTextureWidth;
+    private int sourceTextureHeight;
+    private int bannerTextureWidth;
+    private int bannerTextureHeight;
     private boolean released;
 
     GlFrameRenderer(Surface encoderSurface, int width, int height, int bannerWidth, int bannerHeight) {
@@ -89,11 +106,18 @@ final class GlFrameRenderer {
         program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER);
         sourceTexture = createTexture();
         bannerTexture = createTexture();
+        textureUniform = GLES20.glGetUniformLocation(program, "uTexture");
+        keyColorUniform = GLES20.glGetUniformLocation(program, "uKeyColor");
+        similarityUniform = GLES20.glGetUniformLocation(program, "uSimilarity");
+        softnessUniform = GLES20.glGetUniformLocation(program, "uSoftness");
+        useKeyUniform = GLES20.glGetUniformLocation(program, "uUseKey");
+        positionAttribute = GLES20.glGetAttribLocation(program, "aPosition");
+        texCoordAttribute = GLES20.glGetAttribLocation(program, "aTexCoord");
         GLES20.glViewport(0, 0, width, height);
         checkGl("инициализация рендера");
     }
 
-    void render(Bitmap source, Bitmap banner, long presentationTimeNs, ChromakeySettings settings) {
+    void render(Bitmap source, Bitmap banner, long presentationTimeNs, ChromakeySettings settings, float outputAspect) {
         if (released) throw new IllegalStateException("Renderer уже закрыт");
         makeCurrent();
         GLES20.glViewport(0, 0, width, height);
@@ -101,13 +125,14 @@ final class GlFrameRenderer {
         GLES20.glClearColor(0f, 0f, 0f, 1f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
-        upload(sourceTexture, source);
+        upload(sourceTexture, source, true);
         GLES20.glUseProgram(program);
         setKeyUniforms(settings, false);
-        drawQuad(sourceTexture, new float[]{-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f});
+        centerCropTexCoords(source, outputAspect, sourceTexCoords);
+        drawQuad(sourceTexture, sourceVertices, sourceTexCoords);
 
         if (banner != null) {
-            upload(bannerTexture, banner);
+            upload(bannerTexture, banner, false);
             float panelWidth = Math.min(width, height * 1.40f) * ChromakeySettings.clamp(settings.overlayScale, 0.45f, 1f);
             float fullBannerWidth = panelWidth / 0.88f;
             float fullBannerHeight = fullBannerWidth / Math.max(0.1f, bannerAspect);
@@ -115,17 +140,19 @@ final class GlFrameRenderer {
             float halfHeight = fullBannerHeight / height;
             float centerX = (ChromakeySettings.clamp(settings.overlayX, 0f, 1f) - 0.5f) * 2f;
             float centerY = (0.5f - ChromakeySettings.clamp(settings.overlayY, 0f, 1f)) * 2f;
-            float[] vertices = {
-                    centerX - halfWidth, centerY - halfHeight,
-                    centerX + halfWidth, centerY - halfHeight,
-                    centerX - halfWidth, centerY + halfHeight,
-                    centerX + halfWidth, centerY + halfHeight
-            };
+            bannerVertices[0] = centerX - halfWidth;
+            bannerVertices[1] = centerY - halfHeight;
+            bannerVertices[2] = centerX + halfWidth;
+            bannerVertices[3] = centerY - halfHeight;
+            bannerVertices[4] = centerX - halfWidth;
+            bannerVertices[5] = centerY + halfHeight;
+            bannerVertices[6] = centerX + halfWidth;
+            bannerVertices[7] = centerY + halfHeight;
 
             GLES20.glEnable(GLES20.GL_BLEND);
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
             setKeyUniforms(settings, true);
-            drawQuad(bannerTexture, vertices);
+            drawQuad(bannerTexture, bannerVertices);
             GLES20.glDisable(GLES20.GL_BLEND);
         }
 
@@ -135,46 +162,83 @@ final class GlFrameRenderer {
     }
 
     private void setKeyUniforms(ChromakeySettings settings, boolean enabled) {
-        int sampler = GLES20.glGetUniformLocation(program, "uTexture");
-        GLES20.glUniform1i(sampler, 0);
-        int keyLocation = GLES20.glGetUniformLocation(program, "uKeyColor");
-        GLES20.glUniform3f(keyLocation,
+        GLES20.glUniform1i(textureUniform, 0);
+        GLES20.glUniform3f(keyColorUniform,
                 ((settings.keyColor >> 16) & 0xff) / 255f,
                 ((settings.keyColor >> 8) & 0xff) / 255f,
                 (settings.keyColor & 0xff) / 255f);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uSimilarity"), settings.similarity);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uSoftness"), settings.softness);
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uUseKey"), enabled ? 1f : 0f);
+        GLES20.glUniform1f(similarityUniform, settings.similarity);
+        GLES20.glUniform1f(softnessUniform, settings.softness);
+        GLES20.glUniform1f(useKeyUniform, enabled ? 1f : 0f);
     }
 
-    private void upload(int texture, Bitmap bitmap) {
+    // Reuse GPU texture storage frame-to-frame; reallocate only if a decoded frame changes size.
+    private void upload(int texture, Bitmap bitmap, boolean source) {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
-        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0);
+        int oldWidth = source ? sourceTextureWidth : bannerTextureWidth;
+        int oldHeight = source ? sourceTextureHeight : bannerTextureHeight;
+        if (oldWidth == bitmap.getWidth() && oldHeight == bitmap.getHeight()) {
+            GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap);
+        } else {
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0);
+            if (source) {
+                sourceTextureWidth = bitmap.getWidth();
+                sourceTextureHeight = bitmap.getHeight();
+            } else {
+                bannerTextureWidth = bitmap.getWidth();
+                bannerTextureHeight = bitmap.getHeight();
+            }
+        }
+    }
+
+    private static void centerCropTexCoords(Bitmap bitmap, float targetAspect, float[] coords) {
+        float sourceAspect = bitmap.getWidth() / (float) Math.max(1, bitmap.getHeight());
+        float left = 0f, right = 1f, top = 0f, bottom = 1f;
+        if (targetAspect > 0f && sourceAspect > targetAspect) {
+            float visible = targetAspect / sourceAspect;
+            left = (1f - visible) * 0.5f;
+            right = 1f - left;
+        } else if (targetAspect > 0f && sourceAspect < targetAspect) {
+            float visible = sourceAspect / targetAspect;
+            top = (1f - visible) * 0.5f;
+            bottom = 1f - top;
+        }
+        coords[0] = left;
+        coords[1] = bottom;
+        coords[2] = right;
+        coords[3] = bottom;
+        coords[4] = left;
+        coords[5] = top;
+        coords[6] = right;
+        coords[7] = top;
     }
 
     private void drawQuad(int texture, float[] positions) {
-        final float[] texCoords = { 0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f };
-        FloatBuffer positionBuffer = floatBuffer(positions);
-        FloatBuffer texBuffer = floatBuffer(texCoords);
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
-        int positionLocation = GLES20.glGetAttribLocation(program, "aPosition");
-        int texLocation = GLES20.glGetAttribLocation(program, "aTexCoord");
-        GLES20.glEnableVertexAttribArray(positionLocation);
-        GLES20.glEnableVertexAttribArray(texLocation);
-        GLES20.glVertexAttribPointer(positionLocation, 2, GLES20.GL_FLOAT, false, 0, positionBuffer);
-        GLES20.glVertexAttribPointer(texLocation, 2, GLES20.GL_FLOAT, false, 0, texBuffer);
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-        GLES20.glDisableVertexAttribArray(positionLocation);
-        GLES20.glDisableVertexAttribArray(texLocation);
+        drawQuad(texture, positions, defaultTexCoords);
     }
 
-    private static FloatBuffer floatBuffer(float[] values) {
-        FloatBuffer buffer = ByteBuffer.allocateDirect(values.length * 4)
+    private void drawQuad(int texture, float[] positions, float[] texCoords) {
+        positionBuffer.clear();
+        positionBuffer.put(positions);
+        positionBuffer.position(0);
+        texCoordBuffer.clear();
+        texCoordBuffer.put(texCoords);
+        texCoordBuffer.position(0);
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
+        GLES20.glEnableVertexAttribArray(positionAttribute);
+        GLES20.glEnableVertexAttribArray(texCoordAttribute);
+        GLES20.glVertexAttribPointer(positionAttribute, 2, GLES20.GL_FLOAT, false, 0, positionBuffer);
+        GLES20.glVertexAttribPointer(texCoordAttribute, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        GLES20.glDisableVertexAttribArray(positionAttribute);
+        GLES20.glDisableVertexAttribArray(texCoordAttribute);
+    }
+
+    private static FloatBuffer directFloatBuffer(int floatCount) {
+        return ByteBuffer.allocateDirect(floatCount * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer();
-        buffer.put(values).position(0);
-        return buffer;
     }
 
     private int createTexture() {

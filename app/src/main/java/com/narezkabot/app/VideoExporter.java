@@ -15,19 +15,20 @@ import android.view.Surface;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 
-/**
- * Local MP4 exporter. Frames are sampled from the source, the bundled/custom banner is
- * chroma-keyed with OpenGL, while source and banner audio are mixed and re-encoded as AAC.
- */
+/** Renders an ordered edit to 720p-class AVC at 30 fps, keeping the source aspect when requested. */
 final class VideoExporter {
     interface ProgressListener {
         void onProgress(int progress, String message);
     }
 
-    private static final int OUTPUT_FPS = 15;
-    private static final int MAX_OUTPUT_EDGE = 1280;
-    private static final int MAX_BANNER_EDGE = 960;
+    static final int ASPECT_SOURCE = 0;
+    static final int ASPECT_9_16 = 1;
+    static final int ASPECT_16_9 = 2;
+    private static final int OUTPUT_FPS = 30;
+    private static final int MAX_LONG_EDGE = 1280;
 
     private static final class MuxState {
         final MediaMuxer muxer;
@@ -49,8 +50,8 @@ final class VideoExporter {
                        Uri customBannerUri,
                        File bundledBanner,
                        Uri outputUri,
-                       Highlight highlight,
-                       int clipLengthSeconds,
+                       List<EditSegment> segments,
+                       int aspectMode,
                        ChromakeySettings settings,
                        ProgressListener listener) throws Exception {
         MediaMetadataRetriever source = new MediaMetadataRetriever();
@@ -65,21 +66,21 @@ final class VideoExporter {
         Bitmap probe = null;
 
         try {
+            if (segments == null || segments.isEmpty()) throw new IllegalArgumentException("Добавьте фрагмент на таймлайн.");
             source.setDataSource(context, sourceUri);
             long sourceDurationUs = parseLong(source.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION), 0L) * 1000L;
-            long clipStartUs = Math.max(0L, highlight.startMs * 1000L);
-            long clipDurationUs = clipLengthSeconds * 1_000_000L;
-            if (clipStartUs + clipDurationUs > sourceDurationUs + 100_000L) {
-                throw new IllegalArgumentException("Выбранный фрагмент выходит за конец исходного видео.");
-            }
+            long totalDurationUs = validateAndMeasure(segments, sourceDurationUs);
+            EditSegment firstSegment = segments.get(0);
+            long firstSourceTimeUs = firstSegment.startMs * 1000L;
 
             int metadataWidth = (int) parseLong(source.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH), 1280);
             int metadataHeight = (int) parseLong(source.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT), 720);
             int rotation = (int) parseLong(source.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION), 0L);
             if (rotation != 90 && rotation != 180 && rotation != 270) rotation = 0;
 
-            probe = source.getFrameAtTime(clipStartUs, MediaMetadataRetriever.OPTION_CLOSEST);
-            if (probe == null) probe = source.getFrameAtTime(clipStartUs + 500_000L, MediaMetadataRetriever.OPTION_CLOSEST);
+            probe = source.getScaledFrameAtTime(firstSourceTimeUs, MediaMetadataRetriever.OPTION_CLOSEST, 640, 640);
+            if (probe == null) probe = source.getScaledFrameAtTime(firstSourceTimeUs + 500_000L,
+                    MediaMetadataRetriever.OPTION_CLOSEST, 640, 640);
             if (probe == null) throw new IllegalStateException("Не удалось декодировать исходное видео.");
 
             boolean rotateSourceFrames = false;
@@ -88,16 +89,41 @@ final class VideoExporter {
                 boolean probeIsPortrait = probe.getHeight() > probe.getWidth();
                 rotateSourceFrames = metadataExpectsPortrait != probeIsPortrait;
             }
-            int displayWidth = rotateSourceFrames ? probe.getHeight() : probe.getWidth();
-            int displayHeight = rotateSourceFrames ? probe.getWidth() : probe.getHeight();
+            boolean displayedPortrait = rotateSourceFrames
+                    ? probe.getWidth() > probe.getHeight()
+                    : probe.getHeight() > probe.getWidth();
+            int sourceLongEdge = Math.max(metadataWidth, metadataHeight);
+            int sourceShortEdge = Math.max(16, Math.min(metadataWidth, metadataHeight));
+            int displayWidth = displayedPortrait ? sourceShortEdge : sourceLongEdge;
+            int displayHeight = displayedPortrait ? sourceLongEdge : sourceShortEdge;
             probe.recycle();
             probe = null;
 
-            float downscale = Math.min(1f, MAX_OUTPUT_EDGE / (float) Math.max(displayWidth, displayHeight));
-            int outputWidth = even(Math.max(16, Math.round(displayWidth * downscale)));
-            int outputHeight = even(Math.max(16, Math.round(displayHeight * downscale)));
-            int requestWidth = rotateSourceFrames ? outputHeight : outputWidth;
-            int requestHeight = rotateSourceFrames ? outputWidth : outputHeight;
+            // Fixed portrait/landscape modes use an exact 720p canvas. Decode enough of the
+            // source crop to fill that canvas without discarding detail before the GL crop.
+            float targetAspect = targetAspect(aspectMode, displayWidth, displayHeight);
+            int[] outputSize = outputSize(displayWidth, displayHeight, aspectMode);
+            int outputWidth = outputSize[0];
+            int outputHeight = outputSize[1];
+            float outputAspect = outputWidth / (float) outputHeight;
+
+            float decodeScale;
+            if (aspectMode == ASPECT_SOURCE) {
+                decodeScale = Math.min(1f, MAX_LONG_EDGE / (float) Math.max(displayWidth, displayHeight));
+            } else {
+                int cropWidth = displayWidth;
+                int cropHeight = displayHeight;
+                float sourceAspect = displayWidth / (float) Math.max(1, displayHeight);
+                if (sourceAspect > targetAspect) cropWidth = Math.max(1, Math.round(displayHeight * targetAspect));
+                else cropHeight = Math.max(1, Math.round(displayWidth / targetAspect));
+                float requiredWidthScale = outputWidth / (float) cropWidth;
+                float requiredHeightScale = outputHeight / (float) cropHeight;
+                decodeScale = Math.min(1f, Math.max(requiredWidthScale, requiredHeightScale));
+            }
+            int decodeWidth = even(Math.max(16, Math.round(displayWidth * decodeScale)));
+            int decodeHeight = even(Math.max(16, Math.round(displayHeight * decodeScale)));
+            int requestWidth = rotateSourceFrames ? decodeHeight : decodeWidth;
+            int requestHeight = rotateSourceFrames ? decodeWidth : decodeHeight;
 
             long bannerDurationUs;
             int bannerWidth;
@@ -111,16 +137,16 @@ final class VideoExporter {
             bannerDurationUs = parseLong(banner.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION), 5_000L) * 1000L;
             int rawBannerWidth = (int) parseLong(banner.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH), 1080);
             int rawBannerHeight = (int) parseLong(banner.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT), 1920);
-            float bannerScale = Math.min(1f, MAX_BANNER_EDGE / (float) Math.max(rawBannerWidth, rawBannerHeight));
+            float bannerScale = Math.min(1f, 960f / (float) Math.max(rawBannerWidth, rawBannerHeight));
             bannerWidth = even(Math.max(16, Math.round(rawBannerWidth * bannerScale)));
             bannerHeight = even(Math.max(16, Math.round(rawBannerHeight * bannerScale)));
             if (bannerDurationUs <= 0) bannerDurationUs = 5_000_000L;
 
-            final long adDurationUs = Math.min(6_000_000L, Math.max(250_000L, bannerDurationUs));
-            final long[] adStartsUs = createAdWindows(clipLengthSeconds, adDurationUs);
-            if (listener != null) listener.onProgress(3, "Смешиваем звук исходника и баннера…");
+            long adDurationUs = Math.min(6_000_000L, Math.max(250_000L, bannerDurationUs));
+            long[] adStartsUs = createAdWindows(totalDurationUs, adDurationUs);
+            if (listener != null) listener.onProgress(2, "Подготовка звука…");
             AudioMixer.Result audioData = AudioMixer.mixAndEncode(context, sourceUri, customBannerUri, bundledBanner,
-                    clipStartUs, clipDurationUs, adDurationUs, adStartsUs, settings.bannerVolume);
+                    segments, adDurationUs, adStartsUs, settings.bannerVolume);
 
             outputPfd = context.getContentResolver().openFileDescriptor(outputUri, "rw");
             if (outputPfd == null) throw new IOException("Не удалось открыть выбранный файл для записи.");
@@ -130,7 +156,8 @@ final class VideoExporter {
 
             MediaFormat videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outputWidth, outputHeight);
             videoFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            videoFormat.setInteger(MediaFormat.KEY_BIT_RATE, Math.max(1_800_000, Math.min(8_000_000, outputWidth * outputHeight * 4)));
+            int bitrate = Math.max(2_400_000, Math.min(10_000_000, outputWidth * outputHeight * 8));
+            videoFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
             videoFormat.setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS);
             videoFormat.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
@@ -139,12 +166,27 @@ final class VideoExporter {
             encoder.start();
             renderer = new GlFrameRenderer(encoderSurface, outputWidth, outputHeight, bannerWidth, bannerHeight);
 
-            final int frameCount = clipLengthSeconds * OUTPUT_FPS;
+            int frameCount = (int) Math.max(1L, (totalDurationUs * OUTPUT_FPS + 999_999L) / 1_000_000L);
+            long[] segmentOutputStarts = new long[segments.size()];
+            long cumulativeUs = 0L;
+            for (int i = 0; i < segments.size(); i++) {
+                segmentOutputStarts[i] = cumulativeUs;
+                cumulativeUs += segments.get(i).durationMs() * 1000L;
+            }
             MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
+            int currentSegmentIndex = 0;
 
             for (int frameIndex = 0; frameIndex < frameCount; frameIndex++) {
                 long relativeTimeUs = frameIndex * 1_000_000L / OUTPUT_FPS;
-                long sourceTimeUs = Math.min(clipStartUs + relativeTimeUs, Math.max(0L, sourceDurationUs - 1L));
+                if (relativeTimeUs >= totalDurationUs) break;
+                while (currentSegmentIndex < segments.size() - 1
+                        && relativeTimeUs >= segmentOutputStarts[currentSegmentIndex] + segments.get(currentSegmentIndex).durationMs() * 1000L) {
+                    currentSegmentIndex++;
+                }
+                EditSegment edit = segments.get(currentSegmentIndex);
+                long localTimeUs = relativeTimeUs - segmentOutputStarts[currentSegmentIndex];
+                long sourceTimeUs = Math.min(edit.startMs * 1000L + localTimeUs,
+                        Math.max(edit.startMs * 1000L, edit.endMs * 1000L - 1L));
                 Bitmap sourceFrame = source.getScaledFrameAtTime(sourceTimeUs,
                         MediaMetadataRetriever.OPTION_CLOSEST, requestWidth, requestHeight);
                 if (sourceFrame == null) sourceFrame = source.getFrameAtTime(sourceTimeUs, MediaMetadataRetriever.OPTION_CLOSEST);
@@ -160,13 +202,13 @@ final class VideoExporter {
                     }
                 }
                 if (localBannerTimeUs >= 0L) {
-                    long bannerTimeUs = Math.min(Math.max(0L, localBannerTimeUs), Math.max(0L, bannerDurationUs - 1L));
+                    long bannerTimeUs = Math.min(localBannerTimeUs, Math.max(0L, bannerDurationUs - 1L));
                     bannerFrame = banner.getScaledFrameAtTime(bannerTimeUs,
                             MediaMetadataRetriever.OPTION_CLOSEST, bannerWidth, bannerHeight);
                 }
 
                 try {
-                    renderer.render(sourceFrame, bannerFrame, relativeTimeUs * 1000L, settings);
+                    renderer.render(sourceFrame, bannerFrame, relativeTimeUs * 1000L, settings, outputAspect);
                 } finally {
                     sourceFrame.recycle();
                     if (bannerFrame != null) bannerFrame.recycle();
@@ -174,9 +216,9 @@ final class VideoExporter {
                 drainEncoder(encoder, muxState, bufferInfo, false);
                 muxerStarted = muxState.started;
 
-                if (listener != null && (frameIndex % Math.max(1, OUTPUT_FPS / 2) == 0 || frameIndex == frameCount - 1)) {
-                    int progress = 6 + (int) (86f * (frameIndex + 1) / frameCount);
-                    listener.onProgress(progress, "Рендерим кадры " + (frameIndex + 1) + " / " + frameCount);
+                if (listener != null && (frameIndex % 15 == 0 || frameIndex == frameCount - 1)) {
+                    int progress = 5 + (int) (88f * (frameIndex + 1) / frameCount);
+                    listener.onProgress(progress, "Кадр " + (frameIndex + 1) + " / " + frameCount);
                 }
             }
 
@@ -223,6 +265,39 @@ final class VideoExporter {
         }
     }
 
+    private static long validateAndMeasure(List<EditSegment> segments, long sourceDurationUs) {
+        long totalUs = 0L;
+        for (EditSegment segment : segments) {
+            if (segment.startMs < 0L || segment.endMs <= segment.startMs) {
+                throw new IllegalArgumentException("У одного из фрагментов неверные границы.");
+            }
+            long startUs = segment.startMs * 1000L;
+            long endUs = segment.endMs * 1000L;
+            if (endUs > sourceDurationUs + 100_000L) {
+                throw new IllegalArgumentException("Фрагмент выходит за конец исходного видео.");
+            }
+            totalUs += endUs - startUs;
+        }
+        if (totalUs <= 0L || totalUs > 60_000_000L) {
+            throw new IllegalArgumentException("Общая длительность монтажа должна быть от 1 мс до 60 секунд.");
+        }
+        return totalUs;
+    }
+
+    private static float targetAspect(int aspectMode, int sourceWidth, int sourceHeight) {
+        if (aspectMode == ASPECT_9_16) return 9f / 16f;
+        if (aspectMode == ASPECT_16_9) return 16f / 9f;
+        return sourceWidth / (float) Math.max(1, sourceHeight);
+    }
+
+    private static int[] outputSize(int sourceWidth, int sourceHeight, int aspectMode) {
+        if (aspectMode == ASPECT_9_16) return new int[]{720, 1280};
+        if (aspectMode == ASPECT_16_9) return new int[]{1280, 720};
+        float scale = Math.min(1f, MAX_LONG_EDGE / (float) Math.max(sourceWidth, sourceHeight));
+        return new int[]{even(Math.max(16, Math.round(sourceWidth * scale))),
+                even(Math.max(16, Math.round(sourceHeight * scale)))};
+    }
+
     private static void drainEncoder(MediaCodec encoder, MuxState state, MediaCodec.BufferInfo info, boolean waitForOutput) throws Exception {
         while (!state.videoEnded) {
             int status = encoder.dequeueOutputBuffer(info, waitForOutput ? 10_000L : 0L);
@@ -250,16 +325,16 @@ final class VideoExporter {
                 state.videoEnded = true;
                 return;
             }
-            if (!waitForOutput) return;
+            if (waitForOutput) continue;
         }
     }
 
-    private static long[] createAdWindows(int clipLengthSeconds, long adDurationUs) {
-        int blocks = (clipLengthSeconds + 29) / 30;
+    private static long[] createAdWindows(long totalDurationUs, long adDurationUs) {
+        int blocks = (int) ((totalDurationUs + 30_000_000L - 1L) / 30_000_000L);
         long[] starts = new long[blocks];
         for (int block = 0; block < blocks; block++) {
             long blockStart = block * 30_000_000L;
-            long blockEnd = Math.min(clipLengthSeconds * 1_000_000L, blockStart + 30_000_000L);
+            long blockEnd = Math.min(totalDurationUs, blockStart + 30_000_000L);
             long duration = Math.min(adDurationUs, blockEnd - blockStart);
             starts[block] = blockStart + (blockEnd - blockStart - duration) / 2L;
         }

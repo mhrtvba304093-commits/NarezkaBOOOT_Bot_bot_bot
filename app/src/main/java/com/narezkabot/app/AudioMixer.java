@@ -71,17 +71,37 @@ final class AudioMixer {
                                Uri sourceUri,
                                Uri bannerUri,
                                File bundledBanner,
-                               long clipStartUs,
-                               long clipDurationUs,
+                               List<EditSegment> segments,
                                long bannerDurationUs,
                                long[] adStartsUs,
                                float bannerGain) throws Exception {
-        int outputFrames = (int) Math.min(Integer.MAX_VALUE / 2,
-                Math.max(1L, clipDurationUs * OUTPUT_SAMPLE_RATE / 1_000_000L));
+        long totalDurationUs = 0L;
+        int outputFrames = 0;
+        for (EditSegment segment : segments) {
+            long durationUs = Math.max(0L, segment.endMs - segment.startMs) * 1000L;
+            totalDurationUs += durationUs;
+            outputFrames = Math.addExact(outputFrames, (int) (durationUs * OUTPUT_SAMPLE_RATE / 1_000_000L));
+        }
+        if (totalDurationUs <= 0L || totalDurationUs > 60_000_000L) {
+            throw new IllegalArgumentException("Длительность монтажа должна быть не больше 60 секунд.");
+        }
         short[] mixed = new short[outputFrames * OUTPUT_CHANNELS];
-        DecodedPcm source = decode(context, sourceUri, null, clipStartUs,
-                clipStartUs + clipDurationUs, clipStartUs, clipDurationUs);
-        if (source.hasAudio) System.arraycopy(source.samples, 0, mixed, 0, Math.min(mixed.length, source.samples.length));
+        boolean sourceHasAudio = false;
+        int destinationFrame = 0;
+        for (EditSegment segment : segments) {
+            long segmentStartUs = segment.startMs * 1000L;
+            long segmentEndUs = segment.endMs * 1000L;
+            long segmentDurationUs = segmentEndUs - segmentStartUs;
+            DecodedPcm part = decode(context, sourceUri, null, segmentStartUs,
+                    segmentEndUs, segmentStartUs, segmentDurationUs);
+            sourceHasAudio |= part.hasAudio;
+            if (part.hasAudio) {
+                int copyCount = Math.min(part.samples.length,
+                        (outputFrames - destinationFrame) * OUTPUT_CHANNELS);
+                System.arraycopy(part.samples, 0, mixed, destinationFrame * OUTPUT_CHANNELS, copyCount);
+            }
+            destinationFrame += (int) (segmentDurationUs * OUTPUT_SAMPLE_RATE / 1_000_000L);
+        }
 
         boolean bannerHasAudio = false;
         if (bannerGain > 0f) {
@@ -93,8 +113,8 @@ final class AudioMixer {
                         ChromakeySettings.clamp(bannerGain, 0f, 3f));
             }
         }
-        if (!source.hasAudio && !bannerHasAudio) return null;
-        return encode(mixed, clipDurationUs);
+        if (!sourceHasAudio && !bannerHasAudio) return null;
+        return encode(mixed, totalDurationUs);
     }
 
     private static DecodedPcm decode(Context context,
