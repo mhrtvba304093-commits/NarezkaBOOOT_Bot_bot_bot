@@ -2,10 +2,6 @@ name: Build and publish Android release
 
 on:
   push:
-    branches:
-      - "arena/e48e2ad3-narezkabooot-bot-bot-bot"
-    paths:
-      - ".github/workflows/android-release.yml"
     tags:
       - "v1.*"
 
